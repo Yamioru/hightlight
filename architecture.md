@@ -11,7 +11,7 @@ pipeline.py       — оркестрация шагов и кэш
     asr_local.py      — faster-whisper + diarize + PANNs
     transcript.py     — VTT/json3, реплики, Groq Whisper, роли, speech_kind
     selector.py       — Gemini map/reduce + find_bookends + find_hooks + pick_short_moment
-    topics.py         — skip_topics.txt (жёсткий запрет) + avoid_topics.txt (лучше не вставлять)
+    topics.py         — skip_topics.txt / avoid_topics.txt (локальные, в gitignore); дефолты в *.example.txt
     snap.py           — snap к полным репликам, не склеивать сюжеты, cap истории, добор из candidates, budget
     vad_snap.py       — Silero VAD только наружу (не резать внутрь реплики)
     word_snap.py      — Whisper word timestamps на краях клипа (не резать слово)
@@ -68,7 +68,7 @@ pipeline.py       — оркестрация шагов и кэш
 
 Приветствие и прощание — **короткие bookends**: «привет/пока + ещё 1–3 фразы», потолок `GREETING_MAX_SEC` 30 с / `FAREWELL_MAX_SEC` 25 с, не больше 5 реплик. Не весь старт/конец стрима.
 
-Запрещённые темы: [`skip_topics.txt`](skip_topics.txt) — жёсткий бан (вырезаются даже изнутри клипа). [`avoid_topics.txt`](avoid_topics.txt) — лучше не вставлять отдельным хуком/вспышкой; если мельком в истории или приветствии — оставляем. По умолчанию мемкоины во втором файле. Можно переопределить `output/<id>/…` или `--skip-topics` / `--avoid-topics`.
+Запрещённые темы: локальные `skip_topics.txt` / `avoid_topics.txt` в корне (в `.gitignore`) или `output/<id>/`. Шаблоны: [`skip_topics.example.txt`](skip_topics.example.txt) — жёсткий бан (вырезаются даже изнутри клипа); [`avoid_topics.example.txt`](avoid_topics.example.txt) — лучше не вставлять отдельным хуком/вспышкой; если мельком в истории или приветствии — оставляем. Если своего файла нет, берётся example (мемкоины в avoid). Можно `--skip-topics` / `--avoid-topics`.
 
 После последней реплики, если до следующей пауза > 0.8 с, клип тянется ещё до **7 с** (`TAIL_SILENCE_PAD`). Whisper часто ставит конец фразы рано и не записывает хвост; VAD идёт по паузе, пока есть голос, и останавливается за 0.15 с до следующей реплики, **не заезжая внутрь** текущей, если пауза короче 0.15 с.
 

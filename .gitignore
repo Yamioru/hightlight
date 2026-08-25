@@ -1,4 +1,6 @@
 .env
+skip_topics.txt
+avoid_topics.txt
 .venv/
 venv/
 __pycache__/

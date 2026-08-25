@@ -29,7 +29,8 @@ def load_topic_list(path: Path | None) -> list[str]:
 def find_topic_file(work: Path, explicit: Path | None, name: str) -> Path | None:
     if explicit and explicit.exists():
         return explicit
-    for cand in (work / name, ROOT / name):
+    example = ROOT / f"{Path(name).stem}.example.txt"
+    for cand in (work / name, ROOT / name, example):
         if cand.exists():
             return cand
     return None
