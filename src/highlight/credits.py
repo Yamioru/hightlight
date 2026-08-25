@@ -10,6 +10,7 @@ from highlight.config import (
     CREDITS_MIN_SEC,
     CREDITS_SEC_PER_NICK,
     ROOT,
+    ffmpeg_vencode,
     run_cmd,
     which_ffmpeg,
     which_ffprobe,
@@ -177,22 +178,7 @@ def render_credits(
             "anullsrc=r=48000:cl=stereo",
         ]
     cmd += [
-        "-c:v",
-        "libx264",
-        "-preset",
-        "veryfast",
-        "-crf",
-        "20",
-        "-pix_fmt",
-        "yuv420p",
-        "-c:a",
-        "aac",
-        "-ar",
-        "48000",
-        "-ac",
-        "2",
-        "-b:a",
-        "192k",
+        *ffmpeg_vencode(),
         str(dest),
     ]
     run_cmd(cmd, capture=True)

@@ -1,6 +1,6 @@
 # Архитектура Highlight CLI
 
-CLI на Python 3.10+: из ссылки на YouTube-стрим собирает **один** хайлайт (**25–35 минут**, цель 30) — несколько отдельных историй стримера плюс самые яркие вспышки (ор, ржака, тильт). Не два куска по 8–10 минут. Рамка ролика: **заставка → холодное открытие → bridge → приветствие → контент → прощание → титры чата (если есть ники)**; последние ~2.6 с уходят в чёрный. Расшифровка по умолчанию **локальная на GPU**; видео скачивается только выбранными кусками.
+CLI на Python 3.10+: из ссылки на YouTube-стрим собирает **один** хайлайт (**25–35 минут**, цель 30) — несколько отдельных историй стримера плюс самые яркие вспышки (ор, ржака, тильт). Не два куска по 8–10 минут. Рамка ролика: **заставка → холодное открытие → bridge → приветствие → контент → прощание → титры чата (если есть ники)**; последние ~2.6 с уходят в чёрный. Расшифровка по умолчанию **локальная на GPU**; монтаж кодирует **NVENC** (`h264_nvenc`), если ffmpeg и драйвер это умеют, иначе `libx264` на CPU. Видео скачивается только выбранными кусками.
 
 ## Слои
 
@@ -25,7 +25,7 @@ pipeline.py       — оркестрация шагов и кэш
     chapters.py       — таймкоды хайлайта + ссылки на момент в исходном стриме
     yt_localize.py    — Gemini-перевод + YouTube: RU title/description/tags, localizations, thumbnail
     yt_upload.py      — videos.insert (только по кнопке UI), канал, список uploads
-    ui/               — локальный FastAPI на 127.0.0.1: очередь GPU-задач, статика
+    ui/               — локальный FastAPI на 127.0.0.1: очередь GPU-задач, статика, переключатель кодека монтажа (GPU/CPU)
     covers_ab.py      — варианты обложек для A/B в Studio (`highlight covers`)
     models.py         — контракты данных (HighlightMeta, ShortPlan, …)
     config.py         — ключи, лимиты, DEFAULT_YT_TAGS, SHORT_MAX_SEC, константы ASR/bookends/VAD/intro
@@ -38,7 +38,7 @@ pipeline.py       — оркестрация шагов и кэш
 4. Fallback: `--asr groq` или `--asr youtube`.
 5. Gemini `find_bookends` + отдельный `find_hooks` (cold open) + map/reduce `mix`. Reduce собирает **5–10 отдельных историй** по 1.5–5 мин на 25–35 мин ролика, а не 2 блока по 9 минут. Темы: `skip_topics.txt` — никогда; `avoid_topics.txt` — не отдельным моментом (мемкоины), мельком внутри истории/приветствия ок.
 6. Snap к **целым** репликам (начало и конец мысли). Silero VAD на краях может только **сдвинуть start раньше / end позже**, никогда внутрь реплики Whisper: зазор 0.15 с до следующей реплики ставится только если пауза длиннее, иначе клип держит `ceil_end`. **История = одна тема.** `merge_neighbors` не склеивает `story` с соседями. Окно кандидата дотягивается максимум на `STORY_EXTEND_SEC` 75 с; потолок сюжета `STORY_CLIP_MAX_SEC` 5.5 мин. Раздутый кэш-клип, который накрыл несколько кандидатов, `resolve_story_windows` режет обратно на исходные окна. Если середина короче 25 мин — `fill_from_candidates` добирает непересекающиеся сюжеты из `candidates.json`. Бюджет не выкидывает клип, если из-за этого ролик станет короче минимума. У **историй**: после последней реплики `SPEECH_END_PAD` 0.55 с; если пауза > 0.8 с — ещё до **7 с** (`TAIL_SILENCE_PAD`), VAD дотягивает хвост. **Хук = одна реплика ASR** (текст панчлайна / окно Gemini): `[u.start − PAD_BEFORE, u.end + PAD_AFTER]`. Соседей не клеим, `end = start + 4` запрещён — одна фраза может быть 4–6 с. Реплика, которая **стартует ровно в момент конца** панчлайна, считается следующей (Whisper часто так режет); в неё не заезжаем дальше `HOOK_SYLLABLE_BLEED` 0.12 с. VAD/word_snap двигают края хука **только в зазоре** `(prev.end, next.start)`: если Whisper опоздал — start к реальному onset; если рано кончил — end к концу острова/слова. Нельзя тянуть start в предыдущую фразу. Greeting/farewell без 7-секундного хвоста. После VAD — `word_snap` на краях (мусор вроде «Субтитры» игнор). CLI печатает шаги склейки. Нарезка: `-ss` **до** `-i` + transcode. **Не** `-c copy`. Если есть превью-исходник (`source.mp4`) — им режем только `-q 240/360`. Для 1080p исходник той же высоты не качается: только range-фрагменты. Хуки без 120 мс audio fade (только click 20 мс). Таймкоды в описании считает монтаж по реальной склейке (интро + хуки + bridge), не Gemini. В описании два блока: главы хайлайта (хуки как **Хайп**) и отдельно ссылки на моменты исходного стрима (`https://youtu.be/<id>?t=`, без часов стрима в тексте). Заголовки и строки `title.txt` — с большой буквы.
-7. Скачать секции, склейка: **intro → hooks (10–20 с) → bridge → greeting (~30 с) → контент → farewell (~25 с)**; в конце титры чата, если есть ники. Последние ~2.6 с ролика fade-to-black. Без title-card. `-q 240` — превью 426×240; весь стрим в 240p качать можно (`source.mp4`). `-q 1080` — финал 1920×1080: **только куски хайлайта**. Сначала HLS (ffmpeg `-ss` по плейлисту — только нужные сегменты). Если HLS нет или мало высоты — progressive DASH: байтовый `&range=` в query googlevideo (не HTTP `Range`: ffmpeg `-ss` по videoplayback даёт 403). 240p `source.mp4` не апскейлится. `--keep-plan` не трогает snap/VAD, только пересобирает видео. Клипы: `media_*_240p` / `media_*_1080p`; если прошлые 1080p-клипы были из низкого исходника — перекачиваются. Копии `highlight.240p.mp4` и `highlight.1080p.mp4`.
+7. Скачать секции, склейка: **intro → hooks (10–20 с) → bridge → greeting (~30 с) → контент → farewell (~25 с)**; в конце титры чата, если есть ники. Последние ~2.6 с ролика fade-to-black. Без title-card. `-q 240` — превью 426×240; весь стрим в 240p качать можно (`source.mp4`). `-q 1080` — финал 1920×1080: **только куски хайлайта**. Сначала HLS (ffmpeg `-ss` по плейлисту — только нужные сегменты). Если HLS нет или мало высоты — progressive DASH: байтовый `&range=` в query googlevideo (не HTTP `Range`: ffmpeg `-ss` по videoplayback даёт 403). 240p `source.mp4` не апскейлится. `--keep-plan` не трогает snap/VAD, только пересобирает видео. Клипы: `media_*_240p` / `media_*_1080p`; если прошлые 1080p-клипы были из низкого исходника — перекачиваются. Копии `highlight.240p.mp4` и `highlight.1080p.mp4`. Кодирование H.264: по умолчанию **NVENC** (`h264_nvenc`), иначе `libx264`. Переключатель: UI «Видео GPU/CPU» (шапка), CLI `--video-encoder gpu|cpu|auto`, env `HIGHLIGHT_VIDEO_ENCODER`. Фильтры (scale-in, blur, xfade, 9:16) на CPU — полного CUDA-пайплайна под этот граф нет. Нарезка и склейка: `-ss` **до** `-i` + transcode **H.264** (`h264_nvenc` / fallback `libx264`). **Не** `-c copy`. Фильтры (scale-in, blur, xfade, 9:16) остаются на CPU — у них нет полного CUDA-эквивалента; узкое место было в кодировании. `HIGHLIGHT_VIDEO_ENCODER=cpu` принудительно `libx264`.
 8. Обложка: YuNet-лицо в углу (не чат) → rembg без фона; фон — локальный SDXL-Turbo img2img; текст Pillow.
 9. Шортс (если не `--no-short`): второй запрос Gemini `pick_short_moment` по уже собранному `highlight.json`. Холодное открытие = те же хуки (без удлинения) + один `kind=story` кусок-затравка (не funny/rage), мысль закончена, суммарно ≤ `SHORT_MAX_SEC` 59 с. Story не берём из первых `SHORT_SKIP_START_SEC` (10 мин) — часто интро без вебки. Нет intro/bridge/титров. Вёрстка 1080×1920: сверху вебка на blur, снизу геймплей. Вебка: YuNet+Haar по углам кадра (лицо в оверлее); если мимо — `highlight webcam` (мышью обвести область) пишет `webcam_box.json` и шортс берёт её. Артефакты: `highlight/short/` (`short.json`, `clips/`, `boxes.json`, `short.mp4`, `title.txt`, `cover.jpg`). В описании шортса нет ссылки на исходный стрим; когда известен id залитого хайлайта (`highlight/youtube_id.txt` или `--highlight-id`) — строка `Продолжение в хайлайте стрима: https://youtu.be/<id>`. `--keep-plan` переиспользует `short.json` (описание со ссылкой переписывается). Команда `highlight short` собирает шортс из готового хайлайта или пересобирает 9:16 из `short/`.
 
@@ -96,7 +96,7 @@ pipeline.py       — оркестрация шагов и кэш
 ## API и локальные модели
 
 - Gemini текст: `gemini-3.6-flash` → … → `gemini-2.5-flash`.
-- Local: faster-whisper (полный ASR + короткие word timestamps на краях клипа), diarize, PANNs, silero-vad, rembg, SDXL-Turbo, YuNet.
+- Local: faster-whisper (полный ASR + короткие word timestamps на краях клипа), diarize, PANNs, silero-vad, rembg, SDXL-Turbo, YuNet. Монтаж: ffmpeg **h264_nvenc** или `libx264` (`--video-encoder` / UI «Видео» / `HIGHLIGHT_VIDEO_ENCODER`). Whisper — отдельно `--device cuda|cpu`.
 - Groq: optional `--asr groq`.
 
 Ключи: `GEMINI_API_KEY`, опционально `GROQ_API_KEY`.
@@ -113,6 +113,7 @@ A/B обложек (`highlight covers`): после сборки хайлайт�
 ```
 highlight URL [--duration 30] [--mode mix|hype|stories|both]
              [--asr local|groq|youtube] [--device cuda] [--whisper-model large-v3]
+             [--video-encoder gpu|cpu|auto]
              [--chat-nicks path.txt] [--credits-music path.mp3]
              [--skip-topics path.txt] [--avoid-topics path.txt]
              [--intro-sound path.mp3]
@@ -126,6 +127,7 @@ highlight translate VIDEO_ID [--from output/<id>/highlight/title.txt]
 highlight covers STREAM_ID|highlight_dir [-o output]
 
 highlight short STREAM_ID|highlight_dir [--fresh] [--pick-webcam] [--highlight-id YT_ID]
+             [--video-encoder gpu|cpu|auto]
              [--no-cover] [--skip-download] [-q 1080] [-o output]
 
 highlight webcam STREAM_ID|highlight_dir [--clear]
@@ -137,4 +139,4 @@ highlight ui [--port 8765] [-o output] [--no-browser]
 
 ## Ограничения
 
-Локальный UI, не публичный сервис. 10-часовой ASR на GPU долгий — кэш чанков обязателен. Первый SDXL-Turbo / rembg / YuNet качает модели. Скачивание с YouTube может нарушать ToS.
+Локальный UI, не публичный сервис. 10-часовой ASR на GPU долгий — кэш чанков обязателен. Первый SDXL-Turbo / rembg / YuNet качает модели. Монтаж без NVENC или с `--video-encoder cpu` / UI «CPU» идёт через `libx264`. Скачивание с YouTube может нарушать ToS.

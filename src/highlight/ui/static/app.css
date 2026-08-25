@@ -58,6 +58,28 @@ code {
   border-radius: 2px;
 }
 .muted { color: var(--muted); font-size: 0.85rem; }
+.top-tools {
+  display: flex;
+  align-items: center;
+  gap: 1rem;
+  min-width: 0;
+}
+.enc-switch {
+  display: flex;
+  align-items: center;
+  gap: 0.4rem;
+  font-size: 0.85rem;
+  color: var(--muted);
+  white-space: nowrap;
+}
+.enc-switch select {
+  font: inherit;
+  color: var(--text);
+  background: var(--panel-2);
+  border: 1px solid var(--line);
+  border-radius: 8px;
+  padding: 0.28rem 0.5rem;
+}
 .yt-chip {
   font-size: 0.85rem;
   color: var(--muted);

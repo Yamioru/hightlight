@@ -74,6 +74,13 @@ def run_cmd(
         bool,
         typer.Option("--no-short", help="Не собирать вертикальный Short"),
     ] = False,
+    video_encoder: Annotated[
+        Optional[str],
+        typer.Option(
+            "--video-encoder",
+            help="Монтаж: gpu (NVENC) | cpu (libx264) | auto. Не Whisper (--device).",
+        ),
+    ] = None,
 ) -> None:
     """Собрать хайлайт из стрима."""
     mode_l = mode.lower().strip()
@@ -93,27 +100,34 @@ def run_cmd(
         console.print(f"[red]{exc}[/]")
         raise typer.Exit(1) from exc
     try:
-        run_pipeline(
-            url,
-            duration_min=duration,
-            modes=modes,
-            skip_download=skip_download,
-            from_cache=from_cache,
-            no_cover=no_cover,
-            burn_subs=subs,
-            output_root=output,
-            quality=quality,
-            asr=asr_l,  # type: ignore[arg-type]
-            whisper_model=whisper_model,
-            device=device,
-            chat_nicks=chat_nicks,
-            credits_music=credits_music,
-            skip_topics=skip_topics,
-            avoid_topics=avoid_topics,
-            intro_sound=intro_sound,
-            keep_plan=keep_plan,
-            no_short=no_short,
-        )
+        from highlight.config import parse_video_encoder, video_encoder_scope
+
+        try:
+            parse_video_encoder(video_encoder)
+        except ValueError as enc_exc:
+            raise typer.BadParameter(str(enc_exc)) from enc_exc
+        with video_encoder_scope(video_encoder):
+            run_pipeline(
+                url,
+                duration_min=duration,
+                modes=modes,
+                skip_download=skip_download,
+                from_cache=from_cache,
+                no_cover=no_cover,
+                burn_subs=subs,
+                output_root=output,
+                quality=quality,
+                asr=asr_l,  # type: ignore[arg-type]
+                whisper_model=whisper_model,
+                device=device,
+                chat_nicks=chat_nicks,
+                credits_music=credits_music,
+                skip_topics=skip_topics,
+                avoid_topics=avoid_topics,
+                intro_sound=intro_sound,
+                keep_plan=keep_plan,
+                no_short=no_short,
+            )
     except Exception as exc:
         console.print(f"[red]{exc}[/]")
         raise typer.Exit(1) from exc
@@ -295,6 +309,13 @@ def short_cmd(
             help="YouTube id залитого хайлайта (не стрима) для ссылки в описании шортса",
         ),
     ] = None,
+    video_encoder: Annotated[
+        Optional[str],
+        typer.Option(
+            "--video-encoder",
+            help="Монтаж: gpu (NVENC) | cpu (libx264) | auto",
+        ),
+    ] = None,
 ) -> None:
     """Собрать или пересобрать вертикальный Short из материалов хайлайта."""
     from highlight.shorts import build_short, resolve_highlight_dir
@@ -321,16 +342,23 @@ def short_cmd(
             console.print(f"[red]{exc}[/]")
             raise typer.Exit(1) from exc
     try:
-        out = build_short(
-            highlight_dir,
-            work=highlight_dir.parent,
-            quality=quality,
-            fresh=fresh,
-            skip_download=skip_download,
-            no_cover=no_cover,
-            highlight_yt_id=highlight_id,
-            on_progress=lambda msg: console.print(f"  {msg}"),
-        )
+        from highlight.config import parse_video_encoder, video_encoder_scope
+
+        try:
+            parse_video_encoder(video_encoder)
+        except ValueError as enc_exc:
+            raise typer.BadParameter(str(enc_exc)) from enc_exc
+        with video_encoder_scope(video_encoder):
+            out = build_short(
+                highlight_dir,
+                work=highlight_dir.parent,
+                quality=quality,
+                fresh=fresh,
+                skip_download=skip_download,
+                no_cover=no_cover,
+                highlight_yt_id=highlight_id,
+                on_progress=lambda msg: console.print(f"  {msg}"),
+            )
     except Exception as exc:
         console.print(f"[red]{exc}[/]")
         raise typer.Exit(1) from exc

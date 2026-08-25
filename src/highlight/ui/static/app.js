@@ -75,6 +75,19 @@ function watchJob(job) {
   };
 }
 
+function videoEncoder() {
+  return $("videoEncoder").value === "cpu" ? "cpu" : "gpu";
+}
+
+function bindEncoder() {
+  const key = "highlight.videoEncoder";
+  const saved = localStorage.getItem(key);
+  if (saved === "cpu" || saved === "gpu") $("videoEncoder").value = saved;
+  $("videoEncoder").addEventListener("change", () => {
+    localStorage.setItem(key, videoEncoder());
+  });
+}
+
 async function startJob(path, body) {
   const job = await api(path, { method: "POST", body: JSON.stringify(body) });
   watchJob(job);
@@ -338,6 +351,7 @@ function bind() {
         keep_plan: $("runKeepPlan").checked,
         from_cache: $("runFromCache").checked,
         no_short: $("runNoShort").checked,
+        video_encoder: videoEncoder(),
       });
     } catch (err) {
       alert(err.message);
@@ -352,6 +366,7 @@ function bind() {
         fresh: $("shortFresh").checked,
         skip_download: $("shortSkipDl").checked,
         highlight_id: $("shortHighlightId").value || null,
+        video_encoder: videoEncoder(),
       });
     } catch (err) {
       alert(err.message);
@@ -441,5 +456,6 @@ function bind() {
   bindWebcam();
 }
 
+bindEncoder();
 bind();
 refreshAll().then(loadUploads).catch(() => {});

@@ -12,8 +12,8 @@
 ## Что нужно
 
 - Python 3.10+ (лучше 3.11+)
-- [ffmpeg](https://ffmpeg.org/download.html) в `PATH`
-- NVIDIA GPU + CUDA (Whisper и обложка SDXL-Turbo)
+- [ffmpeg](https://ffmpeg.org/download.html) в `PATH` (сборка с NVENC — gyan/BtbN full)
+- NVIDIA GPU + CUDA (Whisper, SDXL-Turbo, кодирование ролика через NVENC)
 - Ключ [Gemini](https://aistudio.google.com/apikey) для отбора моментов
 - Ключ [Groq](https://console.groq.com/) — только для `--asr groq`
 - VPN на `python.exe` / `highlight.exe` / `yt-dlp.exe`, если YouTube/модели режутся
@@ -34,6 +34,8 @@ copy .env.example .env
 В `.env`: `GEMINI_API_KEY=...` (и при необходимости Groq / cookies).
 
 Первый запуск скачает Whisper / PANNs / Silero / rembg / SDXL-Turbo / YuNet (несколько ГБ).
+
+Нарезка и склейка ролика по умолчанию через **NVENC**. В шапке UI переключатель **Видео: GPU / CPU** (если NVENC ломает склейку — CPU). CLI: `--video-encoder cpu`. Whisper по-прежнему `--device`. В логе: `кодек видео: h264_nvenc` или `libx264`.
 
 ## Интерфейс
 

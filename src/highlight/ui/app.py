@@ -13,7 +13,7 @@ from fastapi.responses import FileResponse, HTMLResponse, StreamingResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field
 
-from highlight.config import ROOT
+from highlight.config import ROOT, parse_video_encoder, video_encoder_status
 from highlight.ui.jobs import (
     JobRunner,
     run_assemble,
@@ -49,6 +49,7 @@ class RunBody(BaseModel):
     no_cover: bool = False
     skip_download: bool = False
     duration: int = 30
+    video_encoder: Literal["gpu", "cpu", "auto"] = "gpu"
 
 
 class ShortBody(BaseModel):
@@ -58,6 +59,7 @@ class ShortBody(BaseModel):
     skip_download: bool = False
     no_cover: bool = False
     highlight_id: str | None = None
+    video_encoder: Literal["gpu", "cpu", "auto"] = "gpu"
 
 
 class CoversBody(BaseModel):
@@ -144,7 +146,7 @@ def create_app(output: Path | None = None) -> FastAPI:
 
     @app.get("/api/health")
     def health() -> dict[str, Any]:
-        return {"ok": True, "output": str(_root())}
+        return {"ok": True, "output": str(_root()), "video": video_encoder_status()}
 
     @app.get("/api/projects")
     def api_projects() -> dict[str, Any]:
@@ -259,6 +261,7 @@ def create_app(output: Path | None = None) -> FastAPI:
                 no_cover=body.no_cover,
                 skip_download=body.skip_download,
                 duration=body.duration,
+                video_encoder=parse_video_encoder(body.video_encoder),
             ),
         )
 
@@ -276,6 +279,7 @@ def create_app(output: Path | None = None) -> FastAPI:
                 skip_download=body.skip_download,
                 no_cover=body.no_cover,
                 highlight_id=(body.highlight_id or "").strip() or None,
+                video_encoder=parse_video_encoder(body.video_encoder),
             ),
         )
 

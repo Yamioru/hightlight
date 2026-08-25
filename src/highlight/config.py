@@ -5,7 +5,9 @@ import os
 import re
 import shutil
 import subprocess
+import threading
 import time
+from contextlib import contextmanager
 from pathlib import Path
 
 from dotenv import load_dotenv
@@ -258,6 +260,164 @@ def which_ffprobe() -> str:
     if not exe:
         raise RuntimeError("ffprobe не найден в PATH (идёт вместе с ffmpeg).")
     return exe
+
+
+_NVENC_ARGV = (
+    "-c:v",
+    "h264_nvenc",
+    "-preset",
+    "p4",
+    "-tune",
+    "hq",
+    "-rc",
+    "vbr",
+    "-cq",
+    "20",
+    "-b:v",
+    "0",
+    "-profile:v",
+    "high",
+)
+_X264_ARGV = ("-c:v", "libx264", "-preset", "veryfast", "-crf", "20")
+VIDEO_ENCODER_DEFAULT = "gpu"
+_tls = threading.local()
+_nvenc_ok: bool | None = None
+_encoder_cache: dict[str, tuple[str, ...]] = {}
+
+
+def parse_video_encoder(raw: str | None) -> str:
+    """Return gpu | cpu | auto. Empty uses env HIGHLIGHT_VIDEO_ENCODER, else gpu."""
+    text = (raw if raw is not None else os.getenv("HIGHLIGHT_VIDEO_ENCODER", "")).strip().lower()
+    if not text:
+        return VIDEO_ENCODER_DEFAULT
+    if text in {"cpu", "x264", "libx264"}:
+        return "cpu"
+    if text in {"gpu", "nvenc", "h264_nvenc", "cuda"}:
+        return "gpu"
+    if text == "auto":
+        return "auto"
+    raise ValueError("video encoder: gpu, cpu или auto")
+
+
+def _wanted_video_encoder() -> str:
+    override = getattr(_tls, "choice", None)
+    if override:
+        return override
+    return parse_video_encoder(None)
+
+
+@contextmanager
+def video_encoder_scope(choice: str | None):
+    """Pin montage codec for this thread (gpu NVENC / cpu libx264)."""
+    prev = getattr(_tls, "choice", None)
+    had = hasattr(_tls, "choice")
+    _tls.choice = parse_video_encoder(choice)
+    try:
+        yield _tls.choice
+    finally:
+        if had:
+            _tls.choice = prev
+        elif hasattr(_tls, "choice"):
+            delattr(_tls, "choice")
+
+
+def _nvenc_encodes(ffmpeg: str) -> bool:
+    probe = [
+        ffmpeg,
+        "-hide_banner",
+        "-loglevel",
+        "error",
+        "-f",
+        "lavfi",
+        "-i",
+        "color=c=black:s=256x256:d=0.12:r=30",
+        "-frames:v",
+        "3",
+        *_NVENC_ARGV,
+        "-pix_fmt",
+        "yuv420p",
+        "-an",
+        "-f",
+        "null",
+        "-",
+    ]
+    try:
+        proc = subprocess.run(
+            probe,
+            capture_output=True,
+            text=True,
+            timeout=25,
+            encoding="utf-8",
+            errors="replace",
+        )
+    except (OSError, subprocess.TimeoutExpired):
+        return False
+    return proc.returncode == 0
+
+
+def nvenc_available() -> bool:
+    global _nvenc_ok
+    if _nvenc_ok is not None:
+        return _nvenc_ok
+    try:
+        ffmpeg = which_ffmpeg()
+    except RuntimeError:
+        _nvenc_ok = False
+        return False
+    _nvenc_ok = _nvenc_encodes(ffmpeg)
+    return _nvenc_ok
+
+
+def _ensure_video_encoder() -> tuple[str, ...]:
+    want = _wanted_video_encoder()
+    cached = _encoder_cache.get(want)
+    if cached is not None:
+        return cached
+    if want == "cpu" or not nvenc_available():
+        argv = _X264_ARGV
+    else:
+        argv = _NVENC_ARGV
+    _encoder_cache[want] = argv
+    return argv
+
+
+def ffmpeg_encoder_name() -> str:
+    argv = _ensure_video_encoder()
+    return argv[1] if len(argv) > 1 else "libx264"
+
+
+def ffmpeg_encoder_notice() -> str:
+    want = _wanted_video_encoder()
+    name = ffmpeg_encoder_name()
+    if want == "cpu":
+        return "кодек видео: libx264 (CPU)"
+    if name == "h264_nvenc":
+        return "кодек видео: h264_nvenc (NVENC, GPU)"
+    return "кодек видео: libx264 (CPU; NVENC недоступен)"
+
+
+def video_encoder_status() -> dict[str, object]:
+    want = parse_video_encoder(None)
+    nvenc = nvenc_available()
+    resolved = "libx264" if want == "cpu" or not nvenc else "h264_nvenc"
+    return {"default": want, "nvenc": nvenc, "resolved": resolved}
+
+
+def ffmpeg_vencode(
+    *,
+    audio: bool = True,
+    pix_fmt: bool = True,
+    movflags: bool = False,
+) -> list[str]:
+    """H.264 encode args: NVENC when the GPU/ffmpeg allow it, else libx264."""
+    args = list(_ensure_video_encoder())
+    if pix_fmt:
+        args += ["-pix_fmt", "yuv420p"]
+    if audio:
+        args += ["-c:a", "aac", "-b:a", "192k", "-ar", "48000", "-ac", "2"]
+    if movflags:
+        args += ["-movflags", "+faststart"]
+    return args
 
 
 def find_intro_sound(explicit: Path | None = None) -> Path | None:

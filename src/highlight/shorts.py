@@ -16,6 +16,8 @@ from highlight.config import (
     SHORT_TOP_RATIO,
     SHORT_W,
     apply_short_highlight_link,
+    ffmpeg_encoder_notice,
+    ffmpeg_vencode,
     load_highlight_youtube_id,
     save_highlight_youtube_id,
     write_json,
@@ -433,6 +435,8 @@ def _compose_vertical(
     from highlight.config import run_cmd, which_ffmpeg, which_ffprobe
 
     ffmpeg = which_ffmpeg()
+    if on_progress:
+        on_progress(ffmpeg_encoder_notice())
     vert_dir = short_dir / "vertical"
     if vert_dir.exists():
         shutil.rmtree(vert_dir, ignore_errors=True)
@@ -529,22 +533,7 @@ def _compose_vertical(
             "0",
             "-i",
             str(concat_list),
-            "-c:v",
-            "libx264",
-            "-preset",
-            "veryfast",
-            "-crf",
-            "20",
-            "-c:a",
-            "aac",
-            "-b:a",
-            "192k",
-            "-ar",
-            "48000",
-            "-ac",
-            "2",
-            "-movflags",
-            "+faststart",
+            *ffmpeg_vencode(movflags=True),
             str(out),
         ],
         capture=False,
@@ -684,20 +673,7 @@ def _render_vertical_clip(
         "[vout]",
         "-map",
         "0:a?",
-        "-c:v",
-        "libx264",
-        "-preset",
-        "veryfast",
-        "-crf",
-        "20",
-        "-c:a",
-        "aac",
-        "-b:a",
-        "192k",
-        "-ar",
-        "48000",
-        "-ac",
-        "2",
+        *ffmpeg_vencode(),
         "-shortest",
         str(dest),
     ]

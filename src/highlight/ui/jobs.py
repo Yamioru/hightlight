@@ -240,25 +240,27 @@ def run_assemble(
     no_cover: bool,
     skip_download: bool,
     duration: int,
+    video_encoder: str = "gpu",
 ) -> Callable[[ProgressCb], dict[str, Any]]:
     def _run(log: ProgressCb) -> dict[str, Any]:
-        from highlight.config import which_ffmpeg
+        from highlight.config import video_encoder_scope, which_ffmpeg
         from highlight.pipeline import run_pipeline
 
         which_ffmpeg()
-        run_pipeline(
-            url,
-            duration_min=duration,
-            modes=["mix"],
-            skip_download=skip_download,
-            from_cache=from_cache,
-            no_cover=no_cover,
-            burn_subs=False,
-            output_root=output_root,
-            quality=quality,
-            keep_plan=keep_plan,
-            no_short=no_short,
-        )
+        with video_encoder_scope(video_encoder):
+            run_pipeline(
+                url,
+                duration_min=duration,
+                modes=["mix"],
+                skip_download=skip_download,
+                from_cache=from_cache,
+                no_cover=no_cover,
+                burn_subs=False,
+                output_root=output_root,
+                quality=quality,
+                keep_plan=keep_plan,
+                no_short=no_short,
+            )
         return {"ok": True}
 
     return _run
@@ -273,25 +275,27 @@ def run_short(
     skip_download: bool,
     no_cover: bool,
     highlight_id: str | None,
+    video_encoder: str = "gpu",
 ) -> Callable[[ProgressCb], dict[str, Any]]:
     def _run(log: ProgressCb) -> dict[str, Any]:
-        from highlight.config import which_ffmpeg
+        from highlight.config import video_encoder_scope, which_ffmpeg
         from highlight.shorts import build_short, resolve_highlight_dir
 
         which_ffmpeg()
         highlight = resolve_highlight_dir(stream_id, output_root)
         if not (highlight / "highlight.json").is_file():
             raise RuntimeError(f"Нет highlight.json в {highlight}")
-        out = build_short(
-            highlight,
-            work=highlight.parent,
-            quality=quality,
-            fresh=fresh,
-            skip_download=skip_download,
-            no_cover=no_cover,
-            highlight_yt_id=highlight_id or None,
-            on_progress=log,
-        )
+        with video_encoder_scope(video_encoder):
+            out = build_short(
+                highlight,
+                work=highlight.parent,
+                quality=quality,
+                fresh=fresh,
+                skip_download=skip_download,
+                no_cover=no_cover,
+                highlight_yt_id=highlight_id or None,
+                on_progress=log,
+            )
         return {"out": str(out)}
 
     return _run

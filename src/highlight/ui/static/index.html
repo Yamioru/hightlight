@@ -15,7 +15,16 @@
         <span class="muted">локально · 127.0.0.1</span>
       </div>
     </button>
-    <div class="yt-chip" id="ytChip">YouTube: …</div>
+    <div class="top-tools">
+      <label class="enc-switch" title="Только нарезка и склейка. Whisper и обложка не меняются.">
+        Видео
+        <select id="videoEncoder">
+          <option value="gpu" selected>GPU</option>
+          <option value="cpu">CPU</option>
+        </select>
+      </label>
+      <div class="yt-chip" id="ytChip">YouTube: …</div>
+    </div>
   </header>
 
   <div class="layout">
@@ -34,7 +43,7 @@
     <main class="main">
       <section class="card" id="assembleCard">
         <h2>Собрать хайлайт</h2>
-        <p class="lede">Вставьте ссылку на стрим и нажмите «Собрать». Если открыт старый проект — <strong>Новый</strong> слева (или клик по логотипу) сбросит выбор.</p>
+        <p class="lede">Вставьте ссылку на стрим и нажмите «Собрать». Кодек видео — <strong>GPU / CPU</strong> сверху: если NVENC ломает склейку, переключите на CPU. Если открыт старый проект — <strong>Новый</strong> слева (или клик по логотипу) сбросит выбор.</p>
         <label>Ссылка на стрим
           <input id="runUrl" type="url" placeholder="https://www.youtube.com/watch?v=…">
         </label>
