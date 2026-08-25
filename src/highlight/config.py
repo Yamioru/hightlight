@@ -1,0 +1,490 @@
+from __future__ import annotations
+
+import json
+import os
+import re
+import shutil
+import subprocess
+import time
+from pathlib import Path
+
+from dotenv import load_dotenv
+
+ROOT = Path(__file__).resolve().parents[2]
+load_dotenv(ROOT / ".env")
+load_dotenv()
+
+WINDOW_SEC = 20 * 60
+WINDOW_OVERLAP = 60
+PAUSE_SPLIT = 1.2
+NEIGHBOR_GAP = 3.0
+PAD_BEFORE = 0.12
+PAD_AFTER = 0.55
+DOWNLOAD_PAD = 3.0
+HOOK_ONSET_LOOKBACK = 0.9
+HOOK_SYLLABLE_BLEED = 0.12
+CUT_SEEK_STAMP = "abs_ss_transcode_v1"
+DEFAULT_DURATION_MIN = 30
+MIN_DURATION_MIN = 25
+MAX_DURATION_MIN = 35
+STORY_CLIP_MAX_SEC = 330.0
+STORY_EXTEND_SEC = 75.0
+STORY_FILL_MIN_SEC = 18.0
+HYPE_FILL_MIN_SEC = 12.0
+TITLE_CARD_SEC = 0.0
+VIDEO_HEIGHT_DEFAULT = 1080
+PREVIEW_HEIGHT = 240
+FULL_SOURCE_MAX_HEIGHT = 360
+DEFAULT_MODE = "mix"
+HYPE_KINDS = frozenset({"funny", "rage", "clutch", "drama", "hook"})
+BOOKEND_KINDS = frozenset({"greeting", "farewell", "hook"})
+MIX_HYPE_RATIO = 0.28
+VAD_EDGE_PAD = 2.5
+VAD_TAIL_LOOKAHEAD = 2.5
+VAD_WORD_LOOKBACK = 1.2
+SPEECH_END_PAD = 0.55
+TAIL_SILENCE_PAD = 7.0
+TAIL_SILENCE_GAP = 0.8
+NEXT_UTTERANCE_GUARD = 0.15
+NEXT_UTTERANCE_MIN = 0.04
+HOOK_TARGET_SEC = 15.0
+HOOK_MIN_TOTAL = 12.0
+HOOK_MAX_TOTAL = 18.0
+SHORT_MAX_SEC = 59.0
+SHORT_MIN_STORY_SEC = 8.0
+SHORT_CONCAT_PAD = 0.15
+SHORT_W = 1080
+SHORT_H = 1920
+SHORT_TOP_RATIO = 0.42
+SHORT_HASHTAGS = "#Shorts #dota2 #highlights #twitch"
+SHORT_SKIP_START_SEC = 10 * 60
+WEBCAM_MIN_W_RATIO = 0.22
+WEBCAM_MIN_H_RATIO = 0.32
+WEBCAM_MAX_W_RATIO = 0.42
+WEBCAM_MAX_H_RATIO = 0.50
+WEBCAM_SCORE_MIN = 0.78
+HOOK_CLIP_MIN = 1.0
+HOOK_CLIP_MAX = 4.0
+HOOK_CLIP_SLACK = 0.4
+WORD_EDGE_WINDOW = 1.2
+HOOK_MIN_SPEECH_SEC = 0.7
+HOOK_MIN_TEXT = 6
+HOOK_SPEECH_RATIO = 0.45
+GREETING_MAX_SEC = 30.0
+FAREWELL_MAX_SEC = 25.0
+BOOKEND_MIN_SEC = 8.0
+BOOKEND_MAX_UTTERANCES = 5
+END_FADE_SEC = 2.6
+AUDIO_XFADE = 0.12
+PUNCH_FRAMES = 6
+PUNCH_ZOOM = 1.00
+SNAP_HEAD_FRAMES = 6
+SNAP_HEAD_SCALE = 0.90
+SNAP_TAIL_FRAMES = 8
+SNAP_TAIL_SEC = 0.22
+INTRO_SOUND = ROOT / "assets" / "intro.mp3"
+INTRO_ZOOM_START = 1.0
+INTRO_ZOOM_HUSH = 1.0
+INTRO_ZOOM = 1.15
+INTRO_HIT_FALLBACK = 2.0
+INTRO_RUMBLE_SEC = 1.0
+INTRO_HUSH_SEC = 1.0
+INTRO_PUNCH_FRAMES = 8
+BRIDGE_SEC = 1.2
+CREDITS_MIN_SEC = 8.0
+CREDITS_MAX_SEC = 25.0
+CREDITS_SEC_PER_NICK = 0.4
+
+GROQ_ASH = 7200
+GROQ_ASD = 28800
+GROQ_MAX_FILE_MB = 24
+GROQ_CHUNK_SEC = 10 * 60
+GROQ_CHUNK_OVERLAP = 2.0
+
+# Сначала свежие Flash (3.x), потом алиас и 2.5. Можно переопределить GEMINI_MODEL в .env.
+GEMINI_MODELS_DEFAULT = (
+    "gemini-3.6-flash",
+    "gemini-3.5-flash",
+    "gemini-flash-latest",
+    "gemini-3-flash-preview",
+    "gemini-2.5-flash",
+)
+GROQ_WHISPER_MODEL = "whisper-large-v3-turbo"
+
+# Local GPU ASR
+DEFAULT_ASR = "local"
+WHISPER_MODEL_DEFAULT = "large-v3"
+ASR_DEVICE_DEFAULT = "cuda"
+ASR_COMPUTE_TYPE = "float16"
+ASR_CHUNK_SEC = 10 * 60
+ASR_CHUNK_OVERLAP = 2.0
+GREETING_WINDOW_SEC = 20 * 60
+FAREWELL_WINDOW_SEC = 25 * 60
+EVENT_SCORE_THRESHOLD = 0.25
+EVENT_LABELS = (
+    "Laughter",
+    "Baby laughter",
+    "Giggle",
+    "Chuckle, chortle",
+    "Crying, sobbing",
+    "Baby cry, infant cry",
+    "Screaming",
+    "Shout",
+    "Yell",
+    "Applause",
+    "Cheering",
+    "Crowd",
+)
+EVENT_ALIAS = {
+    "Laughter": "laughter",
+    "Baby laughter": "laughter",
+    "Giggle": "laughter",
+    "Chuckle, chortle": "laughter",
+    "Crying, sobbing": "crying",
+    "Baby cry, infant cry": "crying",
+    "Screaming": "scream",
+    "Shout": "scream",
+    "Yell": "scream",
+    "Applause": "applause",
+    "Cheering": "cheering",
+    "Crowd": "cheering",
+}
+
+CONTINUATION_START = frozenset(
+    {
+        "и",
+        "а",
+        "ну",
+        "ну вот",
+        "короче",
+        "в общем",
+        "вообще",
+        "так",
+        "типа",
+        "это",
+        "вот",
+        "да",
+        "нет",
+        "ну это",
+        "и вот",
+        "и короче",
+        "потому",
+        "потому что",
+        "если",
+        "когда",
+        "чтобы",
+        "но",
+    }
+)
+
+OPEN_END_WORDS = frozenset(
+    {
+        "и",
+        "а",
+        "но",
+        "что",
+        "как",
+        "когда",
+        "если",
+        "потому",
+        "короче",
+        "типа",
+        "ну",
+        "вот",
+        "это",
+        "под",
+        "в",
+        "на",
+        "с",
+        "к",
+        "у",
+        "от",
+        "из",
+        "для",
+        "про",
+        "чтобы",
+        "который",
+        "которая",
+        "которые",
+        "там",
+        "тут",
+        "ещё",
+        "еще",
+        "просто",
+        "типа",
+        "будто",
+        "именно",
+    }
+)
+
+
+def mode_output_name(mode: str) -> str:
+    return "highlight" if mode == "mix" else mode
+
+
+def gemini_api_key() -> str:
+    key = os.getenv("GEMINI_API_KEY", "").strip()
+    if not key:
+        raise RuntimeError("Нет GEMINI_API_KEY. Скопируйте .env.example в .env и вставьте ключ.")
+    return key
+
+
+def gemini_models() -> tuple[str, ...]:
+    preferred = os.getenv("GEMINI_MODEL", "").strip()
+    if preferred:
+        rest = tuple(m for m in GEMINI_MODELS_DEFAULT if m != preferred)
+        return (preferred, *rest)
+    return GEMINI_MODELS_DEFAULT
+
+
+def groq_api_key() -> str:
+    key = os.getenv("GROQ_API_KEY", "").strip()
+    if not key:
+        raise RuntimeError("Нет GROQ_API_KEY. Нужен для расшифровки, если на видео нет субтитров.")
+    return key
+
+
+def which_ffmpeg() -> str:
+    exe = shutil.which("ffmpeg") or shutil.which("ffmpeg.exe")
+    if not exe:
+        raise RuntimeError(
+            "ffmpeg не найден в PATH. Установите ffmpeg и перезапустите терминал."
+        )
+    return exe
+
+
+def which_ffprobe() -> str:
+    exe = shutil.which("ffprobe") or shutil.which("ffprobe.exe")
+    if not exe:
+        raise RuntimeError("ffprobe не найден в PATH (идёт вместе с ffmpeg).")
+    return exe
+
+
+def find_intro_sound(explicit: Path | None = None) -> Path | None:
+    """assets/intro.mp3 from repo root or cwd; optional --intro-sound wins."""
+    candidates: list[Path] = []
+    if explicit is not None:
+        candidates.append(explicit)
+    candidates.extend(
+        [
+            INTRO_SOUND,
+            Path.cwd() / "assets" / "intro.mp3",
+            ROOT / "assets" / "intro.mp3",
+        ]
+    )
+    seen: set[str] = set()
+    for path in candidates:
+        key = str(path)
+        if key in seen:
+            continue
+        seen.add(key)
+        try:
+            if path.is_file() and path.stat().st_size > 1000:
+                return path
+        except OSError:
+            continue
+    return None
+
+
+def run_cmd(
+    args: list[str],
+    *,
+    check: bool = True,
+    capture: bool = False,
+    cwd: Path | None = None,
+) -> subprocess.CompletedProcess[str]:
+    argv = list(args)
+    name = Path(argv[0]).name.lower() if argv else ""
+    if "ffmpeg" in name and "ffprobe" not in name and "-hide_banner" not in argv:
+        argv = [argv[0], "-hide_banner", *argv[1:]]
+    return subprocess.run(
+        argv,
+        check=check,
+        capture_output=capture,
+        text=True,
+        cwd=cwd,
+        encoding="utf-8",
+        errors="replace",
+    )
+
+
+def canvas_size(height: int) -> tuple[int, int]:
+    """Output frame for `-q`. 240 is a fast preview; 1080 is the final cut."""
+    h = int(height)
+    if h >= 1080:
+        return 1920, 1080
+    if h >= 720:
+        return 1280, 720
+    if h >= 480:
+        return 854, 480
+    if h >= 360:
+        return 640, 360
+    return 426, 240
+
+
+def normalize_quality(height: int) -> int:
+    return canvas_size(height)[1]
+
+
+def vf_fit(width: int, height: int, *, extra: str = "") -> str:
+    return (
+        f"scale={width}:{height}:force_original_aspect_ratio=decrease,"
+        f"pad={width}:{height}:(ow-iw)/2:(oh-ih)/2,fps=30{extra}"
+    )
+
+
+def youtube_t_url(video_id: str, seconds: float) -> str:
+    return f"https://youtu.be/{video_id}?t={max(0, int(seconds))}"
+
+
+def youtube_watch_url(video_id: str) -> str:
+    return f"https://youtu.be/{video_id.strip()}"
+
+
+HIGHLIGHT_YT_ID_FILE = "youtube_id.txt"
+_SHORT_STREAM_LINE = re.compile(
+    r"(?im)^(?:стрим|stream)\s*:\s*https?://\S+\s*$"
+)
+_SHORT_CONTINUE_LINE = re.compile(
+    r"(?im)^продолжение в хайлайте стрима\s*:\s*https?://\S+\s*$"
+)
+
+
+def save_highlight_youtube_id(highlight_dir: Path, video_id: str) -> Path:
+    vid = (video_id or "").strip()
+    dest = highlight_dir / HIGHLIGHT_YT_ID_FILE
+    dest.parent.mkdir(parents=True, exist_ok=True)
+    dest.write_text(vid + "\n", encoding="utf-8")
+    return dest
+
+
+def load_highlight_youtube_id(highlight_dir: Path) -> str:
+    path = highlight_dir / HIGHLIGHT_YT_ID_FILE
+    if not path.is_file():
+        return ""
+    return path.read_text(encoding="utf-8").strip().splitlines()[0].strip()
+
+
+def apply_short_highlight_link(text: str, yt_id: str) -> str:
+    """Drop old stream URL; add youtu.be link to the uploaded highlight."""
+    body = _SHORT_CONTINUE_LINE.sub("", _SHORT_STREAM_LINE.sub("", text or ""))
+    body = re.sub(r"\n{3,}", "\n\n", body).strip()
+    vid = (yt_id or "").strip()
+    if not vid:
+        return body
+    url = youtube_watch_url(vid)
+    if url in body:
+        return body
+    return (body + f"\n\nПродолжение в хайлайте стрима: {url}").strip()
+
+
+# YouTube snippet.tags — суммарно ≤ 500 символов (лимит API).
+DEFAULT_YT_TAGS: tuple[str, ...] = (
+    "Cake",
+    "C_a_k_e",
+    "Кекс",
+    "victimcourt",
+    "прохождение",
+    "твич хайлайты",
+    "прохождения",
+    "Хайлайты",
+    "Стример Кейк",
+    "Стример Кекс",
+    "twitch",
+    "highlights",
+    "лучшие моменты",
+    "stream",
+    "games",
+    "top",
+    "дота2",
+    "дота",
+    "дота2моменты",
+    "дота2фан",
+    "дота2мем",
+    "фейлы",
+    "фейл",
+    "dota",
+    "dota2",
+    "dota2live",
+    "dota2highlights",
+    "dota2clips",
+    "dota2shorts",
+    "dota2stream",
+    "дота2стрим",
+    "dotawtf",
+    "dota wtf",
+    "dota 7.33",
+    "7.38 обзор",
+    "7.38 баги",
+    "патч 7.38",
+    "7.38 дота",
+    "абуз 7.38",
+    "баг 7.38",
+    "дота 7.38",
+    "мета 7.38",
+)
+YT_TAGS_MAX_CHARS = 500
+
+
+def fit_youtube_tags(tags: list[str] | tuple[str, ...], *, limit: int = YT_TAGS_MAX_CHARS) -> list[str]:
+    """Keep tag order; drop from the end until joined length fits YouTube's cap."""
+    cleaned: list[str] = []
+    seen: set[str] = set()
+    for raw in tags:
+        tag = " ".join(str(raw).split()).strip()
+        if not tag or tag.lower() in seen:
+            continue
+        seen.add(tag.lower())
+        cleaned.append(tag)
+    while cleaned:
+        # YouTube counts commas between tags toward the limit.
+        used = sum(len(t) for t in cleaned) + max(0, len(cleaned) - 1)
+        if used <= limit:
+            return cleaned
+        cleaned.pop()
+    return cleaned
+
+
+def format_ts(seconds: float) -> str:
+    seconds = max(0.0, seconds)
+    h = int(seconds // 3600)
+    m = int((seconds % 3600) // 60)
+    s = seconds % 60
+    return f"{h:02d}:{m:02d}:{s:06.3f}"
+
+
+def format_ts_short(seconds: float) -> str:
+    seconds = int(max(0, float(seconds)))
+    h = seconds // 3600
+    m = (seconds % 3600) // 60
+    s = seconds % 60
+    if h:
+        return f"{h}:{m:02d}:{s:02d}"
+    return f"{m}:{s:02d}"
+
+
+def parse_json_loose(text: str) -> object:
+    raw = text.strip()
+    if raw.startswith("```"):
+        raw = re.sub(r"^```(?:json)?\s*", "", raw)
+        raw = re.sub(r"\s*```$", "", raw)
+    try:
+        return json.loads(raw)
+    except json.JSONDecodeError:
+        match = re.search(r"\{[\s\S]*\}", raw)
+        if not match:
+            raise
+        return json.loads(match.group(0))
+
+
+def write_json(path: Path, data: object) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(json.dumps(data, ensure_ascii=False, indent=2), encoding="utf-8")
+
+
+def read_json(path: Path) -> object:
+    return json.loads(path.read_text(encoding="utf-8"))
+
+
+def sleep_backoff(attempt: int, base: float = 4.0) -> None:
+    time.sleep(min(60.0, base * (2 ** attempt)))

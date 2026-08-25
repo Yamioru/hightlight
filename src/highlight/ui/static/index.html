@@ -1,0 +1,180 @@
+<!DOCTYPE html>
+<html lang="ru">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Highlight</title>
+  <link rel="stylesheet" href="/static/app.css">
+</head>
+<body>
+  <header class="top">
+    <button type="button" class="brand" id="btnHome" title="Новый хайлайт">
+      <span class="mark"></span>
+      <div>
+        <strong>Highlight</strong>
+        <span class="muted">локально · 127.0.0.1</span>
+      </div>
+    </button>
+    <div class="yt-chip" id="ytChip">YouTube: …</div>
+  </header>
+
+  <div class="layout">
+    <aside class="side">
+      <div class="side-head">
+        <h2>Проекты</h2>
+        <div class="side-actions">
+          <button type="button" class="primary" id="btnNew">Новый</button>
+          <button type="button" class="ghost" id="btnRefresh" title="Обновить список">↻</button>
+        </div>
+      </div>
+      <ul id="projectList" class="plist"></ul>
+      <p class="hint" id="emptyProjects">Нажмите «Новый» и вставьте ссылку на стрим справа.</p>
+    </aside>
+
+    <main class="main">
+      <section class="card" id="assembleCard">
+        <h2>Собрать хайлайт</h2>
+        <p class="lede">Вставьте ссылку на стрим и нажмите «Собрать». Если открыт старый проект — <strong>Новый</strong> слева (или клик по логотипу) сбросит выбор.</p>
+        <label>Ссылка на стрим
+          <input id="runUrl" type="url" placeholder="https://www.youtube.com/watch?v=…">
+        </label>
+        <div class="row">
+          <label>Качество
+            <select id="runQuality">
+              <option value="240">240 превью</option>
+              <option value="1080" selected>1080 финал</option>
+            </select>
+          </label>
+          <label>Минут
+            <input id="runDuration" type="number" min="25" max="35" value="30">
+          </label>
+        </div>
+        <div class="checks">
+          <label><input type="checkbox" id="runKeepPlan"> keep-plan (те же таймкоды, пересобрать видео)</label>
+          <label><input type="checkbox" id="runFromCache"> from-cache (не качать / не ASR заново)</label>
+          <label><input type="checkbox" id="runNoShort"> без шортса</label>
+        </div>
+        <button type="button" class="primary" id="btnRun">Собрать</button>
+      </section>
+
+      <section class="card dim" id="shortCard">
+        <h2>Шортс</h2>
+        <p class="lede">Вертикаль ≤59 с: те же хуки + story-затравка. Нужен готовый highlight.json.</p>
+        <div class="row">
+          <label>Качество
+            <select id="shortQuality">
+              <option value="240">240</option>
+              <option value="1080" selected>1080</option>
+            </select>
+          </label>
+          <label>Id залитого хайлайта
+            <input id="shortHighlightId" type="text" placeholder="N8S7JqvzZio — не id стрима">
+          </label>
+        </div>
+        <div class="checks">
+          <label><input type="checkbox" id="shortFresh"> заново выбрать story (fresh)</label>
+          <label><input type="checkbox" id="shortSkipDl"> только title.txt, без видео</label>
+        </div>
+        <div class="actions">
+          <button type="button" class="primary" id="btnShort">Собрать шортс</button>
+        </div>
+
+        <h3>Вебка</h3>
+        <p class="lede">Обведите область на кадре. Пишется тот же <code>webcam_box.json</code>, что и в CLI.</p>
+        <div class="webcam-wrap">
+          <div class="webcam-stage" id="webcamStage">
+            <img id="webcamImg" alt="Кадр для вебки" hidden>
+            <div id="webcamRect" class="webcam-rect" hidden></div>
+          </div>
+        </div>
+        <div class="actions">
+          <button type="button" id="btnWebcamLoad">Загрузить кадр</button>
+          <button type="button" class="primary" id="btnWebcamSave" disabled>Сохранить область</button>
+          <button type="button" class="ghost" id="btnWebcamClear">Сбросить</button>
+        </div>
+      </section>
+
+      <section class="card dim" id="coversCard">
+        <h2>Обложки A/B</h2>
+        <p class="lede">Варианты в <code>covers_ab/</code>. Победителя можно выбрать для загрузки / упаковки.</p>
+        <button type="button" id="btnCovers">Сгенерировать варианты</button>
+        <div id="coversGrid" class="covers"></div>
+      </section>
+
+      <section class="card dim" id="ytCard">
+        <h2>YouTube</h2>
+        <p class="lede">Загрузка <strong>только по кнопке</strong>, с подтверждением. После заливки — title, теги, переводы, обложка.</p>
+        <div class="actions">
+          <button type="button" id="btnYtLogin">Войти в канал</button>
+          <button type="button" class="ghost" id="btnYtRefresh">Обновить список роликов</button>
+        </div>
+        <div class="row">
+          <label>Приватность новой загрузки
+            <select id="ytPrivacy">
+              <option value="unlisted" selected>unlisted</option>
+              <option value="private">private</option>
+              <option value="public">public</option>
+            </select>
+          </label>
+          <label>Упаковать после загрузки
+            <select id="ytPackage">
+              <option value="1" selected>да (переводы + обложка)</option>
+              <option value="0">нет, только залить mp4</option>
+            </select>
+          </label>
+        </div>
+        <div class="actions">
+          <button type="button" class="danger" id="btnUploadHl">Загрузить хайлайт…</button>
+          <button type="button" class="danger" id="btnUploadShort">Загрузить шортс…</button>
+        </div>
+
+        <h3>Уже залитый ролик</h3>
+        <p class="lede">Если грузили руками в Studio — выберите ролик и упакуйте. Id копировать не нужно.</p>
+        <label>Ролик на канале
+          <select id="ytUploads"><option value="">— список после входа —</option></select>
+        </label>
+        <label>или вставить id / ссылку
+          <input id="ytVideoId" type="text" placeholder="YouTube id или https://youtu.be/…">
+        </label>
+        <div class="row">
+          <label>title.txt
+            <select id="packTarget">
+              <option value="highlight">хайлайт</option>
+              <option value="short">шортс</option>
+            </select>
+          </label>
+          <div class="checks" style="margin-top:1.1rem">
+            <label><input type="checkbox" id="packFresh"> перевести заново</label>
+            <label><input type="checkbox" id="packDry"> только localizations.json</label>
+            <label><input type="checkbox" id="packNoCover"> без обложки</label>
+          </div>
+        </div>
+        <button type="button" class="primary" id="btnPackage">Упаковать в Studio</button>
+        <p class="hint" id="ytHint"></p>
+      </section>
+    </main>
+  </div>
+
+  <section class="log-panel">
+    <div class="log-head">
+      <strong id="logTitle">Лог</strong>
+      <span class="muted" id="logStatus">нет задачи</span>
+    </div>
+    <pre id="log" class="log"></pre>
+  </section>
+
+  <dialog id="confirmDlg">
+    <form method="dialog" class="modal">
+      <h2 id="confirmTitle">Загрузить на YouTube?</h2>
+      <p id="confirmText" class="lede"></p>
+      <p class="warn">Само ничего не заливается. Это отправит mp4 на канал выбранной приватностью.</p>
+      <menu>
+        <button type="submit" value="cancel">Отмена</button>
+        <button type="submit" value="ok" class="danger" id="confirmOk">Загрузить</button>
+      </menu>
+    </form>
+  </dialog>
+
+  <script src="/static/app.js"></script>
+</body>
+</html>

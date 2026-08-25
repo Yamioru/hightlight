@@ -1,0 +1,51 @@
+[build-system]
+requires = ["setuptools>=68", "wheel"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "highlight"
+version = "0.3.0"
+description = "CLI и локальный UI: хайлайт YouTube-стримов (истории + вспышки) с локальным GPU ASR"
+readme = "README.md"
+requires-python = ">=3.10"
+dependencies = [
+  "yt-dlp>=2024.8.0",
+  "google-genai>=1.0.0",
+  "groq>=0.11.0",
+  "typer>=0.12.0",
+  "rich>=13.7.0",
+  "python-dotenv>=1.0.0",
+  "Pillow>=10.4.0",
+  "httpx>=0.27.0",
+  "faster-whisper>=1.0.0",
+  "diarize>=0.1.0",
+  "panns-inference>=0.1.0",
+  "soundfile>=0.12.0",
+  "numpy>=1.24.0",
+  "opencv-python-headless>=4.8.0",
+  "silero-vad>=5.1.0",
+  "rembg>=2.0.0",
+  "diffusers>=0.30.0",
+  "transformers>=4.44.0",
+  "accelerate>=0.33.0",
+  "google-api-python-client>=2.140.0",
+  "google-auth-oauthlib>=1.2.0",
+  "google-auth-httplib2>=0.2.0",
+  "fastapi>=0.115.0",
+  "uvicorn>=0.30.0",
+]
+
+[project.optional-dependencies]
+# torch with CUDA install separately, see README
+
+[project.scripts]
+highlight = "highlight.cli:main"
+
+[tool.setuptools]
+package-dir = {"" = "src"}
+
+[tool.setuptools.packages.find]
+where = ["src"]
+
+[tool.setuptools.package-data]
+"highlight.ui" = ["static/*"]
