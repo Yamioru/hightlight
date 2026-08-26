@@ -132,6 +132,14 @@
             </select>
           </label>
         </div>
+        <label>Теги YouTube (хайлайт и шортс — один список)
+          <textarea id="ytTags" rows="3" placeholder="Cake, Кекс, dota2, …"></textarea>
+        </label>
+        <p class="hint" id="ytTagsHint">Через запятую. Пустое поле + сохранить для видео — взять общие теги.</p>
+        <div class="actions">
+          <button type="button" id="btnTagsSave">Сохранить для этого видео</button>
+          <button type="button" class="ghost" id="btnTagsSaveGlobal">Сохранить как общие</button>
+        </div>
         <div class="actions">
           <button type="button" class="danger" id="btnUploadHl">Загрузить хайлайт…</button>
           <button type="button" class="danger" id="btnUploadShort">Загрузить шортс…</button>

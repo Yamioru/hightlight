@@ -13,7 +13,14 @@ from fastapi.responses import FileResponse, HTMLResponse, StreamingResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field
 
-from highlight.config import ROOT, parse_video_encoder, video_encoder_status
+from highlight.config import (
+    ROOT,
+    YT_TAGS_FILE,
+    parse_video_encoder,
+    save_youtube_tags_text,
+    video_encoder_status,
+    youtube_tags_info,
+)
 from highlight.ui.jobs import (
     JobRunner,
     run_assemble,
@@ -75,6 +82,7 @@ class PackageBody(BaseModel):
     fresh: bool = False
     no_cover: bool = False
     force_login: bool = False
+    tags: str | None = None
 
 
 class UploadBody(BaseModel):
@@ -84,6 +92,13 @@ class UploadBody(BaseModel):
     confirmed: bool
     package: bool = True
     cover_name: str | None = None
+    tags: str | None = None
+
+
+class TagsBody(BaseModel):
+    stream_id: str | None = None
+    scope: Literal["project", "global"] = "project"
+    text: str = ""
 
 
 def create_app(output: Path | None = None) -> FastAPI:
@@ -136,6 +151,11 @@ def create_app(output: Path | None = None) -> FastAPI:
         else:
             guess = hl / "cover.jpg"
         return guess if guess.is_file() else None
+
+    def _apply_project_tags(stream_id: str, text: str | None) -> None:
+        if text is None:
+            return
+        save_youtube_tags_text(_root() / stream_id / YT_TAGS_FILE, text)
 
     @app.get("/", response_class=HTMLResponse)
     def index() -> FileResponse:
@@ -309,6 +329,7 @@ def create_app(output: Path | None = None) -> FastAPI:
         if not vid:
             raise HTTPException(400, "Нужен YouTube id ролика")
         cover = None if body.no_cover else _cover_path(body.stream_id, body.target, body.cover_name)
+        _apply_project_tags(body.stream_id, body.tags)
         return _submit(
             "package",
             f"упаковка {vid}",
@@ -342,6 +363,7 @@ def create_app(output: Path | None = None) -> FastAPI:
         if not title.is_file():
             raise HTTPException(400, f"Нет {title.name}")
         cover = _cover_path(body.stream_id, body.target, body.cover_name)
+        _apply_project_tags(body.stream_id, body.tags)
         label = "хайлайт" if is_hl else "шортс"
         return _submit(
             "upload",
@@ -378,6 +400,41 @@ def create_app(output: Path | None = None) -> FastAPI:
             return {"ok": True, "items": list_my_uploads(max_results=max_results)}
         except Exception as exc:
             return {"ok": False, "error": str(exc), "items": []}
+
+    @app.get("/api/tags")
+    def api_tags_get(stream_id: str | None = Query(default=None)) -> dict[str, Any]:
+        work = None
+        if stream_id:
+            _project(stream_id)
+            work = _root() / stream_id
+        return youtube_tags_info(work)
+
+    @app.put("/api/tags")
+    def api_tags_put(body: TagsBody) -> dict[str, Any]:
+        if body.scope == "global":
+            save_youtube_tags_text(ROOT / YT_TAGS_FILE, body.text)
+            work = None
+            if body.stream_id:
+                try:
+                    _project(body.stream_id)
+                    work = _root() / body.stream_id
+                except HTTPException:
+                    work = None
+            info = youtube_tags_info(None)
+            extra = ""
+            if work is not None:
+                effective = youtube_tags_info(work)
+                if effective.get("source") == "project":
+                    extra = " Этот стрим по-прежнему со своим файлом."
+            out = dict(info)
+            out["hint"] = str(info.get("hint") or "") + extra
+            return out
+        if not body.stream_id:
+            raise HTTPException(400, "Нужен stream_id, чтобы сохранить теги для видео")
+        _project(body.stream_id)
+        work = _root() / body.stream_id
+        save_youtube_tags_text(work / YT_TAGS_FILE, body.text)
+        return youtube_tags_info(work)
 
     return app
 

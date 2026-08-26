@@ -10,6 +10,10 @@ from PIL import Image
 from highlight.chapters import format_title_file
 from highlight.config import (
     DOWNLOAD_PAD,
+    SHORT_CTA_DEFAULT,
+    SHORT_CTA_FADE_SEC,
+    SHORT_CTA_TAIL_MIN_SEC,
+    SHORT_CTA_TAIL_SEC,
     SHORT_H,
     SHORT_HASHTAGS,
     SHORT_MAX_SEC,
@@ -22,7 +26,7 @@ from highlight.config import (
     save_highlight_youtube_id,
     write_json,
 )
-from highlight.cover import extract_frame, render_cover
+from highlight.cover import extract_frame, render_cover, render_short_cta_png
 from highlight.editor import cut_normalized, prepare_clips
 from highlight.models import HighlightClip, HighlightMeta, Mode, ShortPlan, Utterance
 from highlight.selector import pick_short_moment
@@ -173,6 +177,10 @@ def build_short(
                 f"хуки {plan.hooks_sec:.1f}s + story {story_s} "
                 f"(бюджет {plan.remain_sec:.1f}s)"
             )
+    if not (plan.cta or "").strip():
+        plan.cta = SHORT_CTA_DEFAULT
+    if plan.cta_place not in {"seam", "low"}:
+        plan.cta_place = "seam"
     if not plan.hooks and plan.story is None:
         raise RuntimeError("В хайлайте нет хуков и story — шортс собирать не из чего.")
 
@@ -208,6 +216,7 @@ def build_short(
         land,
         short_dir,
         highlight_dir=highlight_dir,
+        plan=plan,
         on_progress=on_progress,
     )
     if not no_cover:
@@ -430,6 +439,7 @@ def _compose_vertical(
     short_dir: Path,
     *,
     highlight_dir: Path,
+    plan: ShortPlan,
     on_progress: ProgressCb,
 ) -> Path:
     from highlight.config import run_cmd, which_ffmpeg, which_ffprobe
@@ -540,8 +550,82 @@ def _compose_vertical(
     )
     if not is_valid_video(out):
         raise RuntimeError("ffmpeg не собрал short.mp4")
+    _burn_short_cta(ffmpeg, out, short_dir, plan, on_progress=on_progress)
     _ = which_ffprobe
     return out
+
+
+def _burn_short_cta(
+    ffmpeg: str,
+    video: Path,
+    short_dir: Path,
+    plan: ShortPlan,
+    *,
+    on_progress: ProgressCb,
+) -> None:
+    from highlight.config import run_cmd
+
+    text = (plan.cta or "").strip() or SHORT_CTA_DEFAULT
+    place = plan.cta_place if plan.cta_place in {"seam", "low"} else "seam"
+    png = short_dir / "cta.png"
+    render_short_cta_png(
+        png,
+        text,
+        place=place,
+        size=(SHORT_W, SHORT_H),
+        seam_y=_even(int(SHORT_H * SHORT_TOP_RATIO)),
+    )
+    try:
+        total = _probe_duration(video)
+    except Exception:
+        total = 30.0
+    hold = min(SHORT_CTA_TAIL_SEC, max(SHORT_CTA_TAIL_MIN_SEC, total * 0.10))
+    hold = min(hold, max(1.6, total - 0.8))
+    start = max(0.0, total - hold)
+    fade = min(SHORT_CTA_FADE_SEC, max(0.15, hold * 0.25))
+    tmp = short_dir / "short.__cta.mp4"
+    if tmp.exists():
+        tmp.unlink()
+    if on_progress:
+        on_progress(f"оверлей CTA «{text}» последние {hold:.0f}s ({place})")
+    fc = (
+        f"[1:v]format=rgba,fade=t=in:st={start:.3f}:d={fade:.3f}:alpha=1[cta];"
+        "[0:v][cta]overlay=0:0:eof_action=pass[v]"
+    )
+    proc = run_cmd(
+        [
+            ffmpeg,
+            "-y",
+            "-i",
+            str(video),
+            "-loop",
+            "1",
+            "-i",
+            str(png),
+            "-filter_complex",
+            fc,
+            "-map",
+            "[v]",
+            "-map",
+            "0:a?",
+            *ffmpeg_vencode(),
+            "-shortest",
+            "-movflags",
+            "+faststart",
+            str(tmp),
+        ],
+        capture=True,
+        check=False,
+    )
+    if proc.returncode == 0 and is_valid_video(tmp):
+        if video.exists():
+            video.unlink()
+        tmp.replace(video)
+        return
+    if on_progress:
+        on_progress("оверлей CTA не наложился — оставляю шортс без текста")
+    if tmp.exists():
+        tmp.unlink()
 
 
 def _detect_box(src: Path, frame_dir: Path) -> tuple[int, int, int, int] | None:

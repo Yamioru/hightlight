@@ -145,6 +145,57 @@ def render_title_card(
     return dest
 
 
+def render_short_cta_png(
+    dest: Path,
+    text: str,
+    *,
+    place: str = "seam",
+    size: tuple[int, int] = (1080, 1920),
+    seam_y: int | None = None,
+) -> Path:
+    """Transparent 9:16 overlay: CTA bar at webcam/game seam or above YouTube chrome."""
+    w, h = size
+    overlay = Image.new("RGBA", (w, h), (0, 0, 0, 0))
+    draw = ImageDraw.Draw(overlay)
+    font = _font(44, black=True)
+    fallback = "продолжение в хайлайте — ссылка в описании"
+    lines = _wrap((text or "").strip() or fallback, font, w - 160)[:2]
+    dummy = ImageDraw.Draw(Image.new("RGB", (10, 10)))
+    heights: list[int] = []
+    widths: list[int] = []
+    for line in lines:
+        bbox = dummy.textbbox((0, 0), line, font=font)
+        widths.append(bbox[2] - bbox[0])
+        heights.append(bbox[3] - bbox[1])
+    gap = 10
+    text_h = sum(heights) + gap * max(0, len(lines) - 1)
+    text_w = max(widths) if widths else w // 2
+    pad_x, pad_y = 28, 16
+    bar_w = min(w - 80, text_w + pad_x * 2)
+    bar_h = text_h + pad_y * 2
+    if (place or "seam").lower() == "low":
+        top = h - 300 - bar_h
+    else:
+        split = seam_y if seam_y is not None else int(h * 0.42)
+        top = split + 18
+    left = (w - bar_w) // 2
+    draw.rounded_rectangle(
+        [left, top, left + bar_w, top + bar_h],
+        radius=10,
+        fill=(10, 9, 8, 210),
+        outline=(210, 198, 170, 80),
+        width=2,
+    )
+    y = top + pad_y
+    for line in lines:
+        _stroked_text(overlay, line, font, y=y, width=w)
+        bbox = dummy.textbbox((0, 0), line, font=font)
+        y += (bbox[3] - bbox[1]) + gap
+    dest.parent.mkdir(parents=True, exist_ok=True)
+    overlay.save(dest, "PNG")
+    return dest
+
+
 def _badge_label(mode: Mode) -> str:
     if mode == "hype":
         return "хайлайт"

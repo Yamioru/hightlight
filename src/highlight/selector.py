@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import re
 import time
 from typing import Any
 
@@ -15,6 +16,7 @@ from highlight.config import (
     HOOK_MIN_TOTAL,
     NEIGHBOR_GAP,
     SHORT_CONCAT_PAD,
+    SHORT_CTA_DEFAULT,
     SHORT_HASHTAGS,
     SHORT_MAX_SEC,
     SHORT_MIN_STORY_SEC,
@@ -173,10 +175,14 @@ Story-клипы хайлайта и их реплики:
   "title": "заголовок шортса ≤ 100 символов, не копия title хайлайта",
   "cover_lines": ["2–5 слов", "ещё 2–5 слов"],
   "description": "2–4 коротких предложения без таймкодов, без глав и без URL (ссылку на хайлайт подставит монтаж). В конце хештеги, обязательно #Shorts",
+  "cta": "1 строка ≤ 42 символа НА ЭКРАН шортса: deadpan/ирония, обязательно смысл «продолжение в хайлайте» и «ссылка в описании». Без URL, без эмодзи, без CAPS",
+  "cta_place": "seam",
   "start_id": 120,
   "end_id": 135,
   "reason": "почему это хорошая затравка"
 }}
+cta_place: seam — полоска между вебкой и игрой; low — низ кадра над кнопками YouTube.
+cta не копирует title. Примеры тона: «дальше в хайлайте — ссылка в описании», «полный разбор в хайлайте, тык в описание».
 """
 
 REDUCE_MIX = """Ты монтируешь ОДИН хайлайт русскоязычного стрима.
@@ -445,6 +451,8 @@ def pick_short_moment(
         story=story,
         highlight_yt_id="",
     )
+    plan.cta = _short_cta(str(data.get("cta") or ""))
+    plan.cta_place = _short_cta_place(str(data.get("cta_place") or ""))
     return plan
 
 
@@ -615,6 +623,32 @@ def _fit_story_window(
         flavor=parent.flavor,
         edge_text=edge_text(utterances, start, end),
     )
+
+
+def _short_cta(raw: str) -> str:
+    text = re.sub(r"https?://\S+", "", raw or "", flags=re.I)
+    text = re.sub(r"\s+", " ", text).strip(" .")
+    text = text.lower()
+    if len(text) > 56:
+        cut = text[:56]
+        text = cut.rsplit(" ", 1)[0] if " " in cut else cut
+    blob = text
+    has_hl = "хайлайт" in blob or "highlight" in blob
+    has_link = "описан" in blob or "ссылк" in blob
+    if not text or not has_hl:
+        return SHORT_CTA_DEFAULT
+    if not has_link:
+        text = text.rstrip(" .,") + " — ссылка в описании"
+        if len(text) > 56:
+            return SHORT_CTA_DEFAULT
+    return text
+
+
+def _short_cta_place(raw: str) -> str:
+    p = (raw or "").strip().lower()
+    if p in {"low", "bottom", "низ", "внизу"}:
+        return "low"
+    return "seam"
 
 
 def _clip_short_title(title: str) -> str:

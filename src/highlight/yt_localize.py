@@ -496,7 +496,7 @@ def localize_video_from_title_file(
     out_json: Path | None = None,
     on_progress: ProgressCb = None,
 ) -> dict[str, dict[str, str]]:
-    from highlight.config import DEFAULT_YT_TAGS
+    from highlight.config import stream_dir_from_title, youtube_tags_info
 
     title, prose, chapters, stream = split_title_file(title_file)
     _, description = parse_title_file(title_file)
@@ -524,7 +524,14 @@ def localize_video_from_title_file(
         on_progress(f"сохранил черновик: {dump_path}")
     if dry_run:
         return locs
-    tag_list = list(tags) if tags is not None else list(DEFAULT_YT_TAGS)
+    work = stream_dir_from_title(title_file)
+    if tags is not None:
+        tag_list = list(tags)
+    else:
+        info = youtube_tags_info(work)
+        tag_list = list(info["tags"])
+        if on_progress:
+            on_progress(f"теги: {info['hint']}")
     push_localizations(
         video_id,
         locs,

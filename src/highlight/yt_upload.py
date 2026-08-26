@@ -7,7 +7,7 @@ from typing import Any, Callable
 from googleapiclient.errors import HttpError
 from googleapiclient.http import MediaFileUpload
 
-from highlight.config import DEFAULT_YT_TAGS, fit_youtube_tags
+from highlight.config import fit_youtube_tags, load_youtube_tags
 from highlight.yt_localize import (
     parse_title_file,
     upload_thumbnail,
@@ -109,7 +109,7 @@ def upload_mp4(
     if on_progress:
         on_progress("OAuth YouTube…")
     yt = youtube_service(force_login=force_login)
-    fitted = fit_youtube_tags(tags if tags is not None else list(DEFAULT_YT_TAGS))
+    fitted = fit_youtube_tags(tags if tags is not None else load_youtube_tags())
     body = {
         "snippet": {
             "title": (title or media.stem)[:100],
@@ -227,11 +227,13 @@ def upload_and_package(
     if not title_file.is_file():
         raise RuntimeError(f"Нет title.txt: {title_file}")
     title, description = parse_title_file(title_file)
+    tag_list = load_youtube_tags(title_file=title_file)
     vid = upload_mp4(
         media,
         title=title,
         description=description,
         privacy=privacy,
+        tags=tag_list,
         on_progress=on_progress,
     )
     if is_highlight and highlight_dir is not None:
@@ -253,6 +255,7 @@ def upload_and_package(
             title_file,
             cover=cover_path,
             upload_cover=False,
+            tags=tag_list,
             on_progress=on_progress,
         )
     except Exception as exc:

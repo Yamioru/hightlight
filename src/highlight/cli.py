@@ -167,6 +167,13 @@ def translate_cmd(
         bool,
         typer.Option("--no-cover", help="Не заливать обложку"),
     ] = False,
+    yt_tags: Annotated[
+        Optional[Path],
+        typer.Option(
+            "--yt-tags",
+            help="Файл тегов через запятую (иначе output/<id>/youtube_tags.txt, затем youtube_tags.txt в корне)",
+        ),
+    ] = None,
 ) -> None:
     """RU title/description/tags + переводы + обложка в Studio."""
     from highlight.youtube import video_id_from_url
@@ -196,6 +203,15 @@ def translate_cmd(
         f"языков автодубляжа: {len(AUTO_DUB_LOCALES)} "
         f"({', '.join(c for c, _ in AUTO_DUB_LOCALES[:6])}…)"
     )
+    tags = None
+    if yt_tags is not None:
+        if not yt_tags.is_file():
+            console.print(f"[red]Нет файла тегов: {yt_tags}[/]")
+            raise typer.Exit(1)
+        from highlight.config import load_youtube_tags
+
+        tags = load_youtube_tags(explicit=yt_tags)
+
     console.print(
         "[dim]Заливаю RU описание + теги + переводы"
         + (" + обложку" if cover_path else "")
@@ -210,6 +226,7 @@ def translate_cmd(
             fresh=fresh,
             cover=cover_path,
             upload_cover=not no_cover,
+            tags=tags,
             on_progress=lambda msg: console.print(f"  {msg}"),
         )
     except Exception as exc:

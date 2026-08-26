@@ -60,6 +60,10 @@ SHORT_H = 1920
 SHORT_TOP_RATIO = 0.42
 SHORT_HASHTAGS = "#Shorts #dota2 #highlights #twitch"
 SHORT_SKIP_START_SEC = 10 * 60
+SHORT_CTA_DEFAULT = "продолжение в хайлайте — ссылка в описании"
+SHORT_CTA_FADE_SEC = 0.45
+SHORT_CTA_TAIL_SEC = 4.5
+SHORT_CTA_TAIL_MIN_SEC = 3.0
 WEBCAM_MIN_W_RATIO = 0.22
 WEBCAM_MIN_H_RATIO = 0.32
 WEBCAM_MAX_W_RATIO = 0.42
@@ -584,10 +588,17 @@ DEFAULT_YT_TAGS: tuple[str, ...] = (
     "мета 7.38",
 )
 YT_TAGS_MAX_CHARS = 500
+YT_TAGS_FILE = "youtube_tags.txt"
+YT_TAGS_EXAMPLE = "youtube_tags.example.txt"
+_YT_TAGS_SOURCE_HINT = {
+    "project": "этот стрим (хайлайт и шортс)",
+    "global": "общие теги (youtube_tags.txt в корне)",
+    "example": "шаблон youtube_tags.example.txt",
+    "builtin": "встроенный список",
+}
 
 
-def fit_youtube_tags(tags: list[str] | tuple[str, ...], *, limit: int = YT_TAGS_MAX_CHARS) -> list[str]:
-    """Keep tag order; drop from the end until joined length fits YouTube's cap."""
+def _clean_youtube_tags(tags: list[str] | tuple[str, ...]) -> list[str]:
     cleaned: list[str] = []
     seen: set[str] = set()
     for raw in tags:
@@ -596,10 +607,134 @@ def fit_youtube_tags(tags: list[str] | tuple[str, ...], *, limit: int = YT_TAGS_
             continue
         seen.add(tag.lower())
         cleaned.append(tag)
+    return cleaned
+
+
+def parse_youtube_tags_text(text: str) -> list[str]:
+    """Comma- or newline-separated tags; `#` starts a comment."""
+    parts: list[str] = []
+    for line in (text or "").splitlines():
+        raw = line.split("#", 1)[0]
+        parts.extend(raw.split(","))
+    return _clean_youtube_tags(parts)
+
+
+def format_youtube_tags_text(tags: list[str] | tuple[str, ...]) -> str:
+    return ", ".join(_clean_youtube_tags(tags))
+
+
+def youtube_tags_char_count(tags: list[str] | tuple[str, ...]) -> int:
+    cleaned = _clean_youtube_tags(tags)
+    if not cleaned:
+        return 0
+    return sum(len(t) for t in cleaned) + len(cleaned) - 1
+
+
+def stream_dir_from_title(title_file: Path) -> Path | None:
+    """`output/<stream_id>` for highlight/title.txt or highlight/short/title.txt."""
+    src = Path(title_file).expanduser().resolve()
+    parent = src.parent
+    if parent.name == "short":
+        parent = parent.parent
+    if parent.name == "highlight" or (parent / "highlight.json").is_file():
+        return parent.parent
+    return None
+
+
+def youtube_tags_candidates(work: Path | None = None) -> list[Path]:
+    out: list[Path] = []
+    if work is not None:
+        out.append(Path(work) / YT_TAGS_FILE)
+    out.append(ROOT / YT_TAGS_FILE)
+    out.append(ROOT / YT_TAGS_EXAMPLE)
+    return out
+
+
+def find_youtube_tags_file(
+    work: Path | None = None,
+    explicit: Path | None = None,
+) -> Path | None:
+    if explicit is not None:
+        path = Path(explicit)
+        return path if path.is_file() else None
+    for cand in youtube_tags_candidates(work):
+        if cand.is_file():
+            return cand
+    return None
+
+
+def load_youtube_tags(
+    work: Path | None = None,
+    *,
+    title_file: Path | None = None,
+    explicit: Path | None = None,
+) -> list[str]:
+    resolved = Path(work) if work is not None else None
+    if resolved is None and title_file is not None:
+        resolved = stream_dir_from_title(title_file)
+    path = find_youtube_tags_file(resolved, explicit)
+    if path is None:
+        return list(DEFAULT_YT_TAGS)
+    tags = parse_youtube_tags_text(path.read_text(encoding="utf-8", errors="replace"))
+    return tags or list(DEFAULT_YT_TAGS)
+
+
+def youtube_tags_info(
+    work: Path | None = None,
+    *,
+    title_file: Path | None = None,
+    explicit: Path | None = None,
+) -> dict[str, object]:
+    resolved = Path(work) if work is not None else None
+    if resolved is None and title_file is not None:
+        resolved = stream_dir_from_title(title_file)
+    path = find_youtube_tags_file(resolved, explicit)
+    tags = load_youtube_tags(resolved, explicit=explicit)
+    fitted = fit_youtube_tags(tags)
+    project_path = (resolved / YT_TAGS_FILE) if resolved is not None else None
+    has_override = bool(project_path and project_path.is_file())
+    if path is None:
+        source = "builtin"
+    elif path.name == YT_TAGS_EXAMPLE:
+        source = "example"
+    elif project_path is not None and path.resolve() == project_path.resolve():
+        source = "project"
+    else:
+        source = "global"
+    used = youtube_tags_char_count(fitted)
+    hint = (
+        f"{_YT_TAGS_SOURCE_HINT[source]} · {len(fitted)} из {len(tags)} тегов "
+        f"в лимите YouTube ({used}/{YT_TAGS_MAX_CHARS} симв.)"
+    )
+    return {
+        "tags": tags,
+        "text": format_youtube_tags_text(tags),
+        "fitted": fitted,
+        "fitted_chars": used,
+        "source": source,
+        "hint": hint,
+        "path": str(path) if path else "",
+        "has_override": has_override,
+    }
+
+
+def save_youtube_tags_text(path: Path, text: str) -> Path:
+    dest = Path(path)
+    tags = parse_youtube_tags_text(text)
+    if not tags:
+        if dest.is_file():
+            dest.unlink()
+        return dest
+    dest.parent.mkdir(parents=True, exist_ok=True)
+    dest.write_text(format_youtube_tags_text(tags) + "\n", encoding="utf-8")
+    return dest
+
+
+def fit_youtube_tags(tags: list[str] | tuple[str, ...], *, limit: int = YT_TAGS_MAX_CHARS) -> list[str]:
+    """Keep tag order; drop from the end until joined length fits YouTube's cap."""
+    cleaned = _clean_youtube_tags(tags)
     while cleaned:
-        # YouTube counts commas between tags toward the limit.
-        used = sum(len(t) for t in cleaned) + max(0, len(cleaned) - 1)
-        if used <= limit:
+        if youtube_tags_char_count(cleaned) <= limit:
             return cleaned
         cleaned.pop()
     return cleaned

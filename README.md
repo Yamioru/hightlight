@@ -62,13 +62,14 @@ highlight ui --port 8765 --no-browser
    ```powershell
    pip install -e .
    highlight translate VIDEO_ID --from output\STREAM_ID\highlight\title.txt
+   highlight translate VIDEO_ID --yt-tags youtube_tags.txt
    highlight translate VIDEO_ID --dry-run   # только localizations.json
    highlight translate VIDEO_ID --fresh     # перевести заново, игнор кэша
    highlight translate VIDEO_ID --no-cover  # без обложки
    ```
    Первый раз откроется браузер (войти аккаунтом **владельца канала**). Токен сохранится в `.yt_oauth_token.json`.
 
-`translate` заливает: **RU** title + description из `title.txt`, **теги** (Cake / Кекс / dota / …), **обложку** `cover.jpg`, плюс переводы title/description на языки автодубляжа (~29). Черновик `localizations.json` рядом с `title.txt` — сохраняется после каждого чанка; при обрыве просто запустите команду снова. Если `--from` — `highlight/title.txt` длинного ролика, id сохраняется в `youtube_id.txt` и в описание шортса подставляется ссылка на этот хайлайт.
+`translate` заливает: **RU** title + description из `title.txt`, **теги** из `youtube_tags.txt` (хайлайт и шортс — один список; через запятую), **обложку** `cover.jpg`, плюс переводы title/description на языки автодубляжа (~29). Сначала ищется `output/<id>/youtube_tags.txt` (этот стрим), затем `youtube_tags.txt` в корне репо (gitignore), затем шаблон [`youtube_tags.example.txt`](youtube_tags.example.txt). YouTube режет суммарно до 500 символов. В UI то же поле в карточке YouTube. CLI: `--yt-tags path.txt`. Черновик `localizations.json` рядом с `title.txt` — сохраняется после каждого чанка; при обрыве просто запустите команду снова. Если `--from` — `highlight/title.txt` длинного ролика, id сохраняется в `youtube_id.txt` и в описание шортса подставляется ссылка на этот хайлайт.
 
 Варианты обложек для A/B в Studio (отдельная команда, после сборки видео):
 
@@ -86,7 +87,7 @@ highlight short 2xnNrVmjNPE
 highlight short output\2xnNrVmjNPE\highlight --fresh
 ```
 
-Выход: `highlight/short/short.mp4` + `title.txt` + `cover.jpg`. Пересборка вёрстки без Gemini — та же команда повторно. `--fresh` заново выбирает story.
+Выход: `highlight/short/short.mp4` + `title.txt` + `cover.jpg`. В конце ролика (~4 с, с fade-in) появляется плашка вроде «продолжение в хайлайте — ссылка в описании» — текст пишет Gemini. Пересборка вёрстки без Gemini — та же команда повторно. `--fresh` заново выбирает story и CTA.
 
 В описании шортса ссылка на **залитый хайлайт**, не на исходный стрим: `Продолжение в хайлайте стрима: https://youtu.be/HIGHLIGHT_ID`. Id появляется после `highlight translate HIGHLIGHT_ID --from …\highlight\title.txt` (пишется в `highlight/youtube_id.txt` и сразу правит `short/title.txt`). Если шортс собираете позже:
 

@@ -114,6 +114,8 @@ class ShortPlan:
     video_id: str = ""
     source_title: str = ""
     stream_url: str = ""
+    cta: str = ""
+    cta_place: str = "seam"
 
     def to_dict(self) -> dict[str, Any]:
         return asdict(self)
@@ -137,4 +139,6 @@ class ShortPlan:
             video_id=str(raw.get("video_id") or ""),
             source_title=str(raw.get("source_title") or ""),
             stream_url=str(raw.get("stream_url") or ""),
+            cta=str(raw.get("cta") or ""),
+            cta_place=str(raw.get("cta_place") or "seam"),
         )

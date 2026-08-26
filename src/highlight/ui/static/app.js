@@ -131,6 +131,8 @@ function newHighlight() {
   $("runUrl").value = "";
   $("shortHighlightId").value = "";
   $("ytHint").textContent = "";
+  $("ytTags").value = "";
+  $("ytTagsHint").textContent = "Через запятую. Пустое поле + сохранить для видео — взять общие теги.";
   const img = $("webcamImg");
   img.hidden = true;
   img.removeAttribute("src");
@@ -150,7 +152,11 @@ function applyProject(p) {
     $(id).classList.toggle("active", on);
     $(id).classList.toggle("dim", !on);
   }
-  if (!p) return;
+  if (!p) {
+    $("ytTags").value = "";
+    $("ytTagsHint").textContent = "Через запятую. Пустое поле + сохранить для видео — взять общие теги.";
+    return;
+  }
   $("runUrl").value = p.url || "";
   $("shortHighlightId").value = p.youtube_id || "";
   $("ytHint").textContent = p.youtube_id
@@ -178,11 +184,41 @@ function renderCovers(p) {
   }
 }
 
+async function loadTags(streamId) {
+  const qs = streamId ? `?stream_id=${encodeURIComponent(streamId)}` : "";
+  try {
+    const data = await api(`/api/tags${qs}`);
+    $("ytTags").value = data.text || "";
+    $("ytTagsHint").textContent = data.hint || "";
+  } catch (err) {
+    $("ytTagsHint").textContent = err.message;
+  }
+}
+
+async function saveTags(scope) {
+  if (scope === "project" && !state.selected) return;
+  const data = await api("/api/tags", {
+    method: "PUT",
+    body: JSON.stringify({
+      stream_id: state.selected ? state.selected.id : null,
+      scope,
+      text: $("ytTags").value,
+    }),
+  });
+  $("ytTags").value = data.text || "";
+  $("ytTagsHint").textContent = data.hint || "сохранено";
+}
+
+function tagsText() {
+  return $("ytTags").value;
+}
+
 async function selectProject(id) {
   const p = await api(`/api/projects/${encodeURIComponent(id)}`);
   state.cover = null;
   applyProject(p);
   renderProjects();
+  await loadTags(p.id);
 }
 
 async function loadProjects() {
@@ -414,6 +450,21 @@ function bind() {
     }
   });
   $("btnYtRefresh").addEventListener("click", loadUploads);
+  $("btnTagsSave").addEventListener("click", async () => {
+    if (!state.selected) return;
+    try {
+      await saveTags("project");
+    } catch (err) {
+      alert(err.message);
+    }
+  });
+  $("btnTagsSaveGlobal").addEventListener("click", async () => {
+    try {
+      await saveTags("global");
+    } catch (err) {
+      alert(err.message);
+    }
+  });
   $("ytUploads").addEventListener("change", () => {
     if ($("ytUploads").value) $("ytVideoId").value = $("ytUploads").value;
   });
@@ -431,6 +482,7 @@ function bind() {
         confirmed: true,
         package: $("ytPackage").value === "1",
         cover_name: state.cover,
+        tags: tagsText(),
       });
     } catch (err) {
       alert(err.message);
@@ -448,6 +500,7 @@ function bind() {
         dry_run: $("packDry").checked,
         fresh: $("packFresh").checked,
         no_cover: $("packNoCover").checked,
+        tags: tagsText(),
       });
     } catch (err) {
       alert(err.message);
