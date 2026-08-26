@@ -4,7 +4,7 @@ from pathlib import Path
 
 from PIL import Image, ImageDraw, ImageEnhance, ImageFilter, ImageFont
 
-from highlight.config import run_cmd, which_ffmpeg
+from highlight.config import SHORT_CTA_BAR_ALPHA, SHORT_CTA_DEFAULT, run_cmd, which_ffmpeg
 from highlight.models import Mode
 
 COVER_W = 1280
@@ -153,13 +153,15 @@ def render_short_cta_png(
     size: tuple[int, int] = (1080, 1920),
     seam_y: int | None = None,
 ) -> Path:
-    """Transparent 9:16 overlay: CTA bar at webcam/game seam or above YouTube chrome."""
+    """Transparent 9:16 overlay: hook bar centered on the webcam/game seam."""
     w, h = size
     overlay = Image.new("RGBA", (w, h), (0, 0, 0, 0))
     draw = ImageDraw.Draw(overlay)
-    font = _font(44, black=True)
-    fallback = "продолжение в хайлайте — ссылка в описании"
-    lines = _wrap((text or "").strip() or fallback, font, w - 160)[:2]
+    raw = " ".join(((text or "").strip() or SHORT_CTA_DEFAULT).split()).upper()
+    font_size = 54
+    max_text_w = int(w * 0.86)
+    font = _font(font_size, black=True)
+    lines = _wrap(raw, font, max_text_w)[:2]
     dummy = ImageDraw.Draw(Image.new("RGB", (10, 10)))
     heights: list[int] = []
     widths: list[int] = []
@@ -167,28 +169,26 @@ def render_short_cta_png(
         bbox = dummy.textbbox((0, 0), line, font=font)
         widths.append(bbox[2] - bbox[0])
         heights.append(bbox[3] - bbox[1])
-    gap = 10
+    gap = 8
     text_h = sum(heights) + gap * max(0, len(lines) - 1)
-    text_w = max(widths) if widths else w // 2
-    pad_x, pad_y = 28, 16
-    bar_w = min(w - 80, text_w + pad_x * 2)
+    text_w = max(widths) if widths else int(w * 0.7)
+    pad_x, pad_y = 36, 22
+    bar_w = min(int(w * 0.92), max(int(w * 0.82), text_w + pad_x * 2))
     bar_h = text_h + pad_y * 2
     if (place or "seam").lower() == "low":
         top = h - 300 - bar_h
     else:
         split = seam_y if seam_y is not None else int(h * 0.42)
-        top = split + 18
+        top = split - bar_h // 2
+    top = max(0, min(top, h - bar_h))
     left = (w - bar_w) // 2
-    draw.rounded_rectangle(
+    draw.rectangle(
         [left, top, left + bar_w, top + bar_h],
-        radius=10,
-        fill=(10, 9, 8, 210),
-        outline=(210, 198, 170, 80),
-        width=2,
+        fill=(0, 0, 0, SHORT_CTA_BAR_ALPHA),
     )
     y = top + pad_y
     for line in lines:
-        _stroked_text(overlay, line, font, y=y, width=w)
+        _bar_text(overlay, line, font, y=y, width=w)
         bbox = dummy.textbbox((0, 0), line, font=font)
         y += (bbox[3] - bbox[1]) + gap
     dest.parent.mkdir(parents=True, exist_ok=True)
@@ -262,6 +262,21 @@ def _stroked_text(
     layer = layer.filter(ImageFilter.SMOOTH)
     overlay.alpha_composite(layer)
     ImageDraw.Draw(overlay).text((x, y), text, font=font, fill=(236, 228, 210, 255))
+
+
+def _bar_text(
+    overlay: Image.Image,
+    text: str,
+    font: ImageFont.FreeTypeFont | ImageFont.ImageFont,
+    *,
+    y: int,
+    width: int,
+) -> None:
+    dummy = ImageDraw.Draw(overlay)
+    bbox = dummy.textbbox((0, 0), text, font=font)
+    tw = bbox[2] - bbox[0]
+    x = max(24, (width - tw) // 2)
+    dummy.text((x, y), text, font=font, fill=(255, 255, 255, 255))
 
 
 def _wrap(text: str, font: ImageFont.ImageFont, max_w: int) -> list[str]:

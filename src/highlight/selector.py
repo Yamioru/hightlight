@@ -16,7 +16,6 @@ from highlight.config import (
     HOOK_MIN_TOTAL,
     NEIGHBOR_GAP,
     SHORT_CONCAT_PAD,
-    SHORT_CTA_DEFAULT,
     SHORT_HASHTAGS,
     SHORT_MAX_SEC,
     SHORT_MIN_STORY_SEC,
@@ -175,14 +174,14 @@ Story-клипы хайлайта и их реплики:
   "title": "заголовок шортса ≤ 100 символов, не копия title хайлайта",
   "cover_lines": ["2–5 слов", "ещё 2–5 слов"],
   "description": "2–4 коротких предложения без таймкодов, без глав и без URL (ссылку на хайлайт подставит монтаж). В конце хештеги, обязательно #Shorts",
-  "cta": "1 строка ≤ 42 символа НА ЭКРАН шортса: deadpan/ирония, обязательно смысл «продолжение в хайлайте» и «ссылка в описании». Без URL, без эмодзи, без CAPS",
+  "cta": "крючок НА ЭКРАН: 3–10 слов, интрига/панчлайн этого момента, можно CAPS и ?!. Без URL, без эмодзи, без «продолжение в хайлайте», без «ссылка в описании». Не копируй title дословно",
   "cta_place": "seam",
   "start_id": 120,
   "end_id": 135,
   "reason": "почему это хорошая затравка"
 }}
-cta_place: seam — полоска между вебкой и игрой; low — низ кадра над кнопками YouTube.
-cta не копирует title. Примеры тона: «дальше в хайлайте — ссылка в описании», «полный разбор в хайлайте, тык в описание».
+cta_place: seam — полоска ровно на стыке вебки и игры (половина на вебка, половина ниже).
+cta — как на старых шортсах: «НЕ ПОВТОРЯЙТЕ ЭТО ДОМА!», «1000 IQ ГИГАМУВ?!», «ИГРА ПОДСТАВИЛА! ОНА ВСЁ СЛЫШАЛА!?».
 """
 
 REDUCE_MIX = """Ты монтируешь ОДИН хайлайт русскоязычного стрима.
@@ -627,20 +626,13 @@ def _fit_story_window(
 
 def _short_cta(raw: str) -> str:
     text = re.sub(r"https?://\S+", "", raw or "", flags=re.I)
-    text = re.sub(r"\s+", " ", text).strip(" .")
-    text = text.lower()
-    if len(text) > 56:
-        cut = text[:56]
+    text = re.sub(r"\s+", " ", text).strip(" ")
+    if len(text) > 72:
+        cut = text[:72]
         text = cut.rsplit(" ", 1)[0] if " " in cut else cut
-    blob = text
-    has_hl = "хайлайт" in blob or "highlight" in blob
-    has_link = "описан" in blob or "ссылк" in blob
-    if not text or not has_hl:
-        return SHORT_CTA_DEFAULT
-    if not has_link:
-        text = text.rstrip(" .,") + " — ссылка в описании"
-        if len(text) > 56:
-            return SHORT_CTA_DEFAULT
+    blob = text.casefold()
+    if "хайлайт" in blob and ("описан" in blob or "ссылк" in blob):
+        return ""
     return text
 
 

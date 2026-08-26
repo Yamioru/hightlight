@@ -11,9 +11,6 @@ from highlight.chapters import format_title_file
 from highlight.config import (
     DOWNLOAD_PAD,
     SHORT_CTA_DEFAULT,
-    SHORT_CTA_FADE_SEC,
-    SHORT_CTA_TAIL_MIN_SEC,
-    SHORT_CTA_TAIL_SEC,
     SHORT_H,
     SHORT_HASHTAGS,
     SHORT_MAX_SEC,
@@ -177,12 +174,11 @@ def build_short(
                 f"хуки {plan.hooks_sec:.1f}s + story {story_s} "
                 f"(бюджет {plan.remain_sec:.1f}s)"
             )
-    if not (plan.cta or "").strip():
-        plan.cta = SHORT_CTA_DEFAULT
-    if plan.cta_place not in {"seam", "low"}:
-        plan.cta_place = "seam"
     if not plan.hooks and plan.story is None:
         raise RuntimeError("В хайлайте нет хуков и story — шортс собирать не из чего.")
+
+    plan.cta = _resolve_hook_text(plan)
+    plan.cta_place = "seam"
 
     yt_id = resolve_highlight_yt_id(highlight_dir, highlight_yt_id)
     plan.description = apply_short_highlight_link(plan.description or "", yt_id)
@@ -555,6 +551,26 @@ def _compose_vertical(
     return out
 
 
+def _legacy_highlight_cta(text: str) -> bool:
+    blob = (text or "").casefold()
+    if "хайлайт" not in blob and "highlight" not in blob:
+        return False
+    return "описан" in blob or "ссылк" in blob or "описании" in blob
+
+
+def _resolve_hook_text(plan: ShortPlan) -> str:
+    raw = (plan.cta or "").strip()
+    if raw and not _legacy_highlight_cta(raw):
+        return raw
+    lines = [str(x).strip() for x in (plan.cover_lines or []) if str(x).strip()]
+    if lines:
+        return " ".join(lines[:2])
+    title = (plan.title or "").strip()
+    if title:
+        return title
+    return SHORT_CTA_DEFAULT
+
+
 def _burn_short_cta(
     ffmpeg: str,
     video: Path,
@@ -565,33 +581,20 @@ def _burn_short_cta(
 ) -> None:
     from highlight.config import run_cmd
 
-    text = (plan.cta or "").strip() or SHORT_CTA_DEFAULT
-    place = plan.cta_place if plan.cta_place in {"seam", "low"} else "seam"
+    text = _resolve_hook_text(plan)
     png = short_dir / "cta.png"
     render_short_cta_png(
         png,
         text,
-        place=place,
+        place="seam",
         size=(SHORT_W, SHORT_H),
         seam_y=_even(int(SHORT_H * SHORT_TOP_RATIO)),
     )
-    try:
-        total = _probe_duration(video)
-    except Exception:
-        total = 30.0
-    hold = min(SHORT_CTA_TAIL_SEC, max(SHORT_CTA_TAIL_MIN_SEC, total * 0.10))
-    hold = min(hold, max(1.6, total - 0.8))
-    start = max(0.0, total - hold)
-    fade = min(SHORT_CTA_FADE_SEC, max(0.15, hold * 0.25))
     tmp = short_dir / "short.__cta.mp4"
     if tmp.exists():
         tmp.unlink()
     if on_progress:
-        on_progress(f"оверлей CTA «{text}» последние {hold:.0f}s ({place})")
-    fc = (
-        f"[1:v]format=rgba,fade=t=in:st={start:.3f}:d={fade:.3f}:alpha=1[cta];"
-        "[0:v][cta]overlay=0:0:eof_action=pass[v]"
-    )
+        on_progress(f"надпись «{text}» на стыке вебки")
     proc = run_cmd(
         [
             ffmpeg,
@@ -603,7 +606,7 @@ def _burn_short_cta(
             "-i",
             str(png),
             "-filter_complex",
-            fc,
+            "[0:v][1:v]overlay=0:0:eof_action=pass[v]",
             "-map",
             "[v]",
             "-map",
@@ -623,7 +626,7 @@ def _burn_short_cta(
         tmp.replace(video)
         return
     if on_progress:
-        on_progress("оверлей CTA не наложился — оставляю шортс без текста")
+        on_progress("надпись не наложилась — оставляю шортс без текста")
     if tmp.exists():
         tmp.unlink()
 

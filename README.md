@@ -87,7 +87,7 @@ highlight short 2xnNrVmjNPE
 highlight short output\2xnNrVmjNPE\highlight --fresh
 ```
 
-Выход: `highlight/short/short.mp4` + `title.txt` + `cover.jpg`. В конце ролика (~4 с, с fade-in) появляется плашка вроде «продолжение в хайлайте — ссылка в описании» — текст пишет Gemini. Пересборка вёрстки без Gemini — та же команда повторно. `--fresh` заново выбирает story и CTA.
+Выход: `highlight/short/short.mp4` + `title.txt` + `cover.jpg`. На стыке вебки и игры весь ролик — полупрозрачная чёрная плашка с белым CAPS-крючком (текст пишет Gemini). Пересборка вёрстки без Gemini — та же команда повторно; старый текст про «ссылка в описании» сам сменится на cover_lines. `--fresh` заново выбирает story и крючок.
 
 В описании шортса ссылка на **залитый хайлайт**, не на исходный стрим: `Продолжение в хайлайте стрима: https://youtu.be/HIGHLIGHT_ID`. Id появляется после `highlight translate HIGHLIGHT_ID --from …\highlight\title.txt` (пишется в `highlight/youtube_id.txt` и сразу правит `short/title.txt`). Если шортс собираете позже:
 
