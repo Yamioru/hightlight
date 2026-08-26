@@ -14,6 +14,7 @@ from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field
 
 from highlight.config import (
+    DEFAULT_DURATION_MIN,
     ROOT,
     YT_TAGS_FILE,
     parse_video_encoder,
@@ -55,7 +56,7 @@ class RunBody(BaseModel):
     no_short: bool = False
     no_cover: bool = False
     skip_download: bool = False
-    duration: int = 30
+    duration: int = DEFAULT_DURATION_MIN
     video_encoder: Literal["gpu", "cpu", "auto"] = "gpu"
 
 
@@ -76,7 +77,7 @@ class CoversBody(BaseModel):
 class PackageBody(BaseModel):
     stream_id: str
     video_id: str
-    target: Literal["highlight", "short"] = "highlight"
+    target: Literal["highlight", "short", "short_captions"] = "highlight"
     cover_name: str | None = None
     dry_run: bool = False
     fresh: bool = False
@@ -87,7 +88,7 @@ class PackageBody(BaseModel):
 
 class UploadBody(BaseModel):
     stream_id: str
-    target: Literal["highlight", "short"]
+    target: Literal["highlight", "short", "short_captions"]
     privacy: Literal["unlisted", "private", "public"] = "unlisted"
     confirmed: bool
     package: bool = True
@@ -146,7 +147,7 @@ def create_app(output: Path | None = None) -> FastAPI:
             if not path.is_file():
                 raise HTTPException(404, f"Нет файла {cover_name}")
             return path
-        if target == "short":
+        if target in {"short", "short_captions"}:
             guess = hl / "short" / "cover.jpg"
         else:
             guess = hl / "cover.jpg"
@@ -316,7 +317,11 @@ def create_app(output: Path | None = None) -> FastAPI:
     def api_package(body: PackageBody) -> dict[str, Any]:
         _project(body.stream_id)
         hl = highlight_dir(_root(), body.stream_id)
-        title = hl / "short" / "title.txt" if body.target == "short" else hl / "title.txt"
+        title = (
+            hl / "short" / "title.txt"
+            if body.target in {"short", "short_captions"}
+            else hl / "title.txt"
+        )
         if not title.is_file():
             raise HTTPException(400, f"Нет {title.name} для {body.target}")
         vid = body.video_id.strip()
@@ -350,21 +355,27 @@ def create_app(output: Path | None = None) -> FastAPI:
             raise HTTPException(400, "Загрузка только после подтверждения")
         _project(body.stream_id)
         hl = highlight_dir(_root(), body.stream_id)
-        if body.target == "short":
+        if body.target == "short_captions":
+            media = hl / "short" / "short_captions.mp4"
+            title = hl / "short" / "title.txt"
+            is_hl = False
+            label = "шортс с текстом"
+        elif body.target == "short":
             media = hl / "short" / "short.mp4"
             title = hl / "short" / "title.txt"
             is_hl = False
+            label = "шортс"
         else:
             media = hl / "highlight.mp4"
             title = hl / "title.txt"
             is_hl = True
+            label = "хайлайт"
         if not media.is_file():
             raise HTTPException(400, f"Нет файла {media.name}")
         if not title.is_file():
             raise HTTPException(400, f"Нет {title.name}")
         cover = _cover_path(body.stream_id, body.target, body.cover_name)
         _apply_project_tags(body.stream_id, body.tags)
-        label = "хайлайт" if is_hl else "шортс"
         return _submit(
             "upload",
             f"загрузка {label} {body.stream_id} ({body.privacy})",

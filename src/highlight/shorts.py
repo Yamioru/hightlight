@@ -3,7 +3,7 @@ from __future__ import annotations
 import json
 import shutil
 from pathlib import Path
-from typing import Callable
+from typing import Any, Callable
 
 from PIL import Image
 
@@ -14,6 +14,8 @@ from highlight.config import (
     SHORT_H,
     SHORT_HASHTAGS,
     SHORT_MAX_SEC,
+    SHORT_TOP_MAX_RATIO,
+    SHORT_TOP_MIN_RATIO,
     SHORT_TOP_RATIO,
     SHORT_W,
     apply_short_highlight_link,
@@ -208,11 +210,20 @@ def build_short(
     if not land:
         raise RuntimeError("Нет исходников для шортса (хуки/story).")
 
+    uts_for_cap = utterances
+    if uts_for_cap is None:
+        try:
+            uts_for_cap = _load_utterances(work)
+        except RuntimeError:
+            uts_for_cap = []
     out = _compose_vertical(
         land,
         short_dir,
         highlight_dir=highlight_dir,
+        highlight=meta,
+        work=work,
         plan=plan,
+        utterances=uts_for_cap,
         on_progress=on_progress,
     )
     if not no_cover:
@@ -435,7 +446,10 @@ def _compose_vertical(
     short_dir: Path,
     *,
     highlight_dir: Path,
+    highlight: HighlightMeta,
+    work: Path,
     plan: ShortPlan,
+    utterances: list[Utterance] | None = None,
     on_progress: ProgressCb,
 ) -> Path:
     from highlight.config import run_cmd, which_ffmpeg, which_ffprobe
@@ -448,7 +462,7 @@ def _compose_vertical(
         shutil.rmtree(vert_dir, ignore_errors=True)
     vert_dir.mkdir(parents=True, exist_ok=True)
     boxes_path = short_dir / "boxes.json"
-    boxes: dict[str, list[int] | None] = {}
+    boxes: dict[str, Any] = {}
     sw0, sh0 = _probe_wh(landscape[0])
     manual = load_manual_webcam_box(highlight_dir, (sw0, sh0))
     if manual:
@@ -480,7 +494,14 @@ def _compose_vertical(
                     f"{highlight_dir.parent.name}"
                 )
 
+    top_h = _webcam_top_h(canonical, sw0, sh0)
+    bot_h = SHORT_H - top_h
+    boxes["_top_h"] = top_h
+    if on_progress:
+        on_progress(f"шапка вебки {SHORT_W}×{top_h} (шов y={top_h})")
+
     parts: list[Path] = []
+    windows: list[dict] = []
     used = 0.0
     for i, src in enumerate(landscape):
         dur = _probe_duration(src)
@@ -508,10 +529,24 @@ def _compose_vertical(
             dest,
             box=box,
             duration=take if take < dur - 0.05 else None,
+            top_h=top_h,
+            bot_h=bot_h,
         )
         if is_valid_video(dest):
             parts.append(dest)
-            used += min(take, _probe_duration(dest))
+            taken = min(take, _probe_duration(dest))
+            src_clip = _source_clip_for(src, highlight, plan)
+            src_start = float(src_clip.start) if src_clip is not None else 0.0
+            windows.append(
+                {
+                    "file": src.name,
+                    "offset": used,
+                    "take": taken,
+                    "src_start": src_start,
+                    "src_end": src_start + taken,
+                }
+            )
+            used += taken
     write_json(boxes_path, boxes)
     if not parts:
         raise RuntimeError("Не собрались вертикальные клипы шортса.")
@@ -546,7 +581,23 @@ def _compose_vertical(
     )
     if not is_valid_video(out):
         raise RuntimeError("ffmpeg не собрал short.mp4")
-    _burn_short_cta(ffmpeg, out, short_dir, plan, on_progress=on_progress)
+    _burn_short_cta(
+        ffmpeg, out, short_dir, plan, top_h=top_h, on_progress=on_progress
+    )
+    from highlight.short_captions import burn_short_captions
+
+    cap = burn_short_captions(
+        ffmpeg,
+        out,
+        short_dir,
+        windows=windows,
+        work=work,
+        top_h=top_h,
+        utterances=utterances or [],
+        on_progress=on_progress,
+    )
+    if on_progress and cap.is_file():
+        on_progress(f"готово: {cap.name}")
     _ = which_ffprobe
     return out
 
@@ -577,6 +628,7 @@ def _burn_short_cta(
     short_dir: Path,
     plan: ShortPlan,
     *,
+    top_h: int,
     on_progress: ProgressCb,
 ) -> None:
     from highlight.config import run_cmd
@@ -588,7 +640,7 @@ def _burn_short_cta(
         text,
         place="seam",
         size=(SHORT_W, SHORT_H),
-        seam_y=_even(int(SHORT_H * SHORT_TOP_RATIO)),
+        seam_y=_even(top_h),
     )
     tmp = short_dir / "short.__cta.mp4"
     if tmp.exists():
@@ -741,12 +793,12 @@ def _render_vertical_clip(
     *,
     box: tuple[int, int, int, int] | None,
     duration: float | None,
+    top_h: int,
+    bot_h: int,
 ) -> None:
     from highlight.config import run_cmd
 
     sw, sh = _probe_wh(src)
-    top_h = _even(int(SHORT_H * SHORT_TOP_RATIO))
-    bot_h = SHORT_H - top_h
     fc = _vertical_filter(sw, sh, box, top_h=top_h, bot_h=bot_h)
     argv = [ffmpeg, "-y", "-hide_banner", "-loglevel", "error"]
     if duration is not None:
@@ -777,15 +829,12 @@ def _vertical_filter(
 ) -> str:
     if box is None:
         return (
-            f"[0:v]split=3[s0][s1][s2];"
-            f"[s0]scale={SHORT_W}:{SHORT_H}:force_original_aspect_ratio=increase,"
-            f"crop={SHORT_W}:{SHORT_H},boxblur=24:8,eq=brightness=-0.06[bg];"
+            f"[0:v]split=2[s1][s2];"
             f"[s1]scale={SHORT_W}:{top_h}:force_original_aspect_ratio=increase,"
-            f"crop={SHORT_W}:{top_h}[top];"
+            f"crop={SHORT_W}:{top_h},setsar=1,format=yuv420p[top];"
             f"[s2]scale={SHORT_W}:{bot_h}:force_original_aspect_ratio=increase,"
-            f"crop={SHORT_W}:{bot_h}[bot];"
-            f"[bg][top]overlay=(W-w)/2:0[mid];"
-            f"[mid][bot]overlay=0:{top_h},format=yuv420p[vout]"
+            f"crop={SHORT_W}:{bot_h},setsar=1,format=yuv420p[bot];"
+            f"[top][bot]vstack=inputs=2,format=yuv420p[vout]"
         )
     l, t, r, b = _clamp_box(box, sw, sh)
     cam_w, cam_h = _even(r - l), _even(b - t)
@@ -797,19 +846,55 @@ def _vertical_filter(
     if cam_w < 8 or cam_h < 8:
         return _vertical_filter(sw, sh, None, top_h=top_h, bot_h=bot_h)
     gx, gy, gw, gh = _game_crop((cam_x, cam_y, cam_x + cam_w, cam_y + cam_h), sw, sh)
-    cam_target_h = _even(int(top_h * 0.92))
     return (
-        f"[0:v]split=3[s0][s1][s2];"
-        f"[s0]scale={SHORT_W}:{SHORT_H}:force_original_aspect_ratio=increase,"
-        f"crop={SHORT_W}:{SHORT_H},boxblur=24:8,eq=brightness=-0.06[bg];"
+        f"[0:v]split=2[s1][s2];"
         f"[s1]crop={cam_w}:{cam_h}:{cam_x}:{cam_y},"
-        f"scale=-2:{cam_target_h},crop=iw-mod(iw\\,2):ih[cam];"
+        f"scale={SHORT_W}:{top_h}:force_original_aspect_ratio=increase,"
+        f"crop={SHORT_W}:{top_h},setsar=1,format=yuv420p[top];"
         f"[s2]crop={gw}:{gh}:{gx}:{gy},"
         f"scale={SHORT_W}:{bot_h}:force_original_aspect_ratio=increase,"
-        f"crop={SHORT_W}:{bot_h}[bot];"
-        f"[bg][cam]overlay=(W-w)/2:({top_h}-h)/2[mid];"
-        f"[mid][bot]overlay=0:{top_h},format=yuv420p[vout]"
+        f"crop={SHORT_W}:{bot_h},setsar=1,format=yuv420p[bot];"
+        f"[top][bot]vstack=inputs=2,format=yuv420p[vout]"
     )
+
+
+def _webcam_top_h(
+    box: tuple[int, int, int, int] | None,
+    sw: int,
+    sh: int,
+) -> int:
+    lo = _even(int(SHORT_H * SHORT_TOP_MIN_RATIO))
+    hi = _even(int(SHORT_H * SHORT_TOP_MAX_RATIO))
+    if box is None or sw < 8 or sh < 8:
+        h = _even(int(SHORT_H * SHORT_TOP_RATIO))
+        return max(lo, min(hi, h))
+    l, t, r, b = _clamp_box(box, sw, sh)
+    cam_w = max(2, r - l)
+    cam_h = max(2, b - t)
+    h = _even(int(SHORT_W * cam_h / cam_w))
+    return max(lo, min(hi, h))
+
+
+def _source_clip_for(
+    src: Path,
+    highlight: HighlightMeta,
+    plan: ShortPlan,
+) -> HighlightClip | None:
+    name = src.name.lower()
+    if name.startswith("hook_"):
+        try:
+            idx = int(src.stem.split("_")[1])
+        except (IndexError, ValueError):
+            return None
+        hooks = [c for c in highlight.clips if c.kind == "hook"]
+        if 0 <= idx < len(hooks):
+            return hooks[idx]
+        if 0 <= idx < len(plan.hooks):
+            return plan.hooks[idx]
+        return None
+    if "story" in name and plan.story is not None:
+        return plan.story
+    return None
 
 
 def _clamp_box(

@@ -84,6 +84,7 @@ def project_payload(root: Path, stream_id: str) -> dict[str, Any]:
         "has_cover": (hl / "cover.jpg").is_file(),
         "has_title": (hl / "title.txt").is_file(),
         "has_short": (short / "short.mp4").is_file(),
+        "has_short_captions": (short / "short_captions.mp4").is_file(),
         "has_short_title": (short / "title.txt").is_file(),
         "has_short_cover": (short / "cover.jpg").is_file(),
         "has_webcam_box": (hl / "webcam_box.json").is_file(),

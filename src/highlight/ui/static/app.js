@@ -106,6 +106,7 @@ function renderProjects() {
     const tags = [];
     if (p.has_highlight) tags.push('<span class="tag on">mp4</span>');
     if (p.has_short) tags.push('<span class="tag on">short</span>');
+    if (p.has_short_captions) tags.push('<span class="tag on">captions</span>');
     if (p.youtube_id) tags.push('<span class="tag on">yt</span>');
     btn.innerHTML = `<span class="t">${esc(p.title || p.id)}</span>
       <span class="muted">${esc(p.id)}</span>
@@ -353,7 +354,12 @@ function bindWebcam() {
 function confirmUpload(target) {
   if (!state.selected) return;
   const privacy = $("ytPrivacy").value;
-  const label = target === "short" ? "шортс (short.mp4)" : "хайлайт (highlight.mp4)";
+  const labels = {
+    highlight: "хайлайт (highlight.mp4)",
+    short: "шортс (short.mp4)",
+    short_captions: "шортс с текстом (short_captions.mp4)",
+  };
+  const label = labels[target] || target;
   $("confirmTitle").textContent = `Загрузить ${label}?`;
   $("confirmText").textContent =
     `${state.selected.title} → канал, privacy=${privacy}. Это отправит файл через YouTube API.`;
@@ -470,6 +476,7 @@ function bind() {
   });
   $("btnUploadHl").addEventListener("click", () => confirmUpload("highlight"));
   $("btnUploadShort").addEventListener("click", () => confirmUpload("short"));
+  $("btnUploadShortCap").addEventListener("click", () => confirmUpload("short_captions"));
   $("confirmDlg").addEventListener("close", async () => {
     const target = state.pendingUpload;
     state.pendingUpload = null;

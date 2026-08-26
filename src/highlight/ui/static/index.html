@@ -55,7 +55,7 @@
             </select>
           </label>
           <label>Минут
-            <input id="runDuration" type="number" min="25" max="35" value="30">
+            <input id="runDuration" type="number" min="24" max="31" value="28">
           </label>
         </div>
         <div class="checks">
@@ -68,7 +68,7 @@
 
       <section class="card dim" id="shortCard">
         <h2>Шортс</h2>
-        <p class="lede">Вертикаль ≤59 с: те же хуки + story-затравка. Нужен готовый highlight.json.</p>
+        <p class="lede">Вертикаль ≤59 с: те же хуки + story-затравка. Нужен готовый highlight.json. Собираются оба файла: плашка-крючок и версия с крупными словами речи.</p>
         <div class="row">
           <label>Качество
             <select id="shortQuality">
@@ -143,6 +143,7 @@
         <div class="actions">
           <button type="button" class="danger" id="btnUploadHl">Загрузить хайлайт…</button>
           <button type="button" class="danger" id="btnUploadShort">Загрузить шортс…</button>
+          <button type="button" class="danger" id="btnUploadShortCap">Загрузить шортс с текстом…</button>
         </div>
 
         <h3>Уже залитый ролик</h3>
@@ -158,6 +159,7 @@
             <select id="packTarget">
               <option value="highlight">хайлайт</option>
               <option value="short">шортс</option>
+              <option value="short_captions">шортс с текстом</option>
             </select>
           </label>
           <div class="checks" style="margin-top:1.1rem">

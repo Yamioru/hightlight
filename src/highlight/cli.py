@@ -47,7 +47,7 @@ def _looks_like_url(token: str) -> bool:
 @app.command("run")
 def run_cmd(
     url: Annotated[str, typer.Argument(help="Ссылка на YouTube")],
-    duration: Annotated[int, typer.Option("--duration", "-d", help="Целевая длина, минуты (25–35)")] = DEFAULT_DURATION_MIN,
+    duration: Annotated[int, typer.Option("--duration", "-d", help="Целевая длина, минуты (24–31)")] = DEFAULT_DURATION_MIN,
     mode: Annotated[str, typer.Option("--mode", "-m", help="mix | hype | stories | both")] = DEFAULT_MODE,
     asr: Annotated[str, typer.Option("--asr", help="local | groq | youtube")] = DEFAULT_ASR,
     whisper_model: Annotated[str, typer.Option("--whisper-model", help="Модель faster-whisper")] = WHISPER_MODEL_DEFAULT,
@@ -334,7 +334,7 @@ def short_cmd(
         ),
     ] = None,
 ) -> None:
-    """Собрать или пересобрать вертикальный Short из материалов хайлайта."""
+    """Собрать или пересобрать вертикальный Short (short.mp4 и short_captions.mp4)."""
     from highlight.shorts import build_short, resolve_highlight_dir
 
     highlight_dir = resolve_highlight_dir(target, output)
