@@ -2,6 +2,8 @@ from __future__ import annotations
 
 import json
 import shutil
+from copy import deepcopy
+from dataclasses import asdict
 from pathlib import Path
 from typing import Any, Callable
 
@@ -27,8 +29,9 @@ from highlight.config import (
 )
 from highlight.cover import extract_frame, render_cover, render_short_cta_png
 from highlight.editor import cut_normalized, prepare_clips
-from highlight.models import HighlightClip, HighlightMeta, Mode, ShortPlan, Utterance
-from highlight.selector import pick_short_moment
+from highlight.models import Candidate, HighlightClip, HighlightMeta, Mode, ShortPlan, Utterance
+from highlight.selector import map_candidates, pick_short_candidates, pick_short_moments
+from highlight.snap import clip_from_candidate
 from highlight.splash import (
     box_center_in,
     box_iou,
@@ -44,6 +47,7 @@ from highlight.youtube import (
 )
 
 ProgressCb = Callable[[str], None] | None
+SHORT_CANDIDATES_FILE = "short_candidates.json"
 
 
 def resolve_highlight_dir(target: str, output: Path = Path("output")) -> Path:
@@ -64,6 +68,8 @@ def highlight_dir_from_title(title_path: Path) -> tuple[Path | None, bool]:
     parent = src.parent
     if parent.name == "short":
         return parent.parent, True
+    if parent.parent.name == "shorts" and parent.name.isdigit():
+        return parent.parent.parent, True
     if (parent / "highlight.json").is_file() or src.name == "title.txt":
         return parent, False
     return None, False
@@ -88,14 +94,363 @@ def resolve_highlight_yt_id(highlight_dir: Path, explicit: str | None = None) ->
     return load_highlight_youtube_id(highlight_dir)
 
 
+def short_dir_for_rank(highlight_dir: Path, rank: int) -> Path:
+    if int(rank) <= 1:
+        return highlight_dir / "short"
+    return highlight_dir / "shorts" / str(int(rank))
+
+
+def short_dir_rel(rank: int) -> str:
+    if int(rank) <= 1:
+        return "short"
+    return f"shorts/{int(rank)}"
+
+
+def load_shorts_index(highlight_dir: Path) -> list[dict[str, Any]]:
+    path = highlight_dir / "shorts.json"
+    if not path.is_file():
+        hero = highlight_dir / "short"
+        if (hero / "short.json").is_file() or (hero / "short.mp4").is_file():
+            return [{"rank": 1, "include_hooks": True, "dir": "short", "title": ""}]
+        return []
+    try:
+        raw = json.loads(path.read_text(encoding="utf-8"))
+    except Exception:
+        return []
+    rows = raw.get("shorts") if isinstance(raw, dict) else None
+    if not isinstance(rows, list):
+        return []
+    out: list[dict[str, Any]] = []
+    for row in rows:
+        if not isinstance(row, dict):
+            continue
+        rank = max(1, int(row.get("rank") or 1))
+        rel = str(row.get("dir") or short_dir_rel(rank)).replace("\\", "/")
+        out.append(
+            {
+                "rank": rank,
+                "include_hooks": bool(row.get("include_hooks", rank == 1)),
+                "dir": rel,
+                "title": str(row.get("title") or ""),
+            }
+        )
+    return out
+
+
+def write_shorts_index(highlight_dir: Path, plans: list[ShortPlan]) -> Path:
+    rows = [
+        {
+            "rank": p.rank,
+            "include_hooks": p.include_hooks,
+            "dir": short_dir_rel(p.rank),
+            "title": p.title,
+        }
+        for p in plans
+    ]
+    path = highlight_dir / "shorts.json"
+    write_json(path, {"shorts": rows})
+    return path
+
+
+def load_short_candidates(highlight_dir: Path) -> list[ShortPlan]:
+    path = highlight_dir / SHORT_CANDIDATES_FILE
+    if not path.is_file():
+        return []
+    try:
+        raw = json.loads(path.read_text(encoding="utf-8"))
+    except Exception:
+        return []
+    rows = raw.get("candidates") if isinstance(raw, dict) else None
+    if not isinstance(rows, list):
+        return []
+    plans: list[ShortPlan] = []
+    for row in rows:
+        if not isinstance(row, dict):
+            continue
+        try:
+            plans.append(ShortPlan.from_dict(row))
+        except Exception:
+            continue
+    return sorted(plans, key=lambda p: p.rank)
+
+
+def save_short_candidate_crop(
+    highlight_dir: Path, rank: int, norm: list[float]
+) -> ShortPlan:
+    plans = load_short_candidates(highlight_dir)
+    plan = next((p for p in plans if p.rank == int(rank)), None)
+    if plan is None:
+        raise RuntimeError(f"Нет кандидата шортса #{rank}.")
+    if len(norm) != 4:
+        raise RuntimeError("Нужны координаты [left, top, right, bottom].")
+    left, top, right, bottom = [max(0.0, min(1.0, float(x))) for x in norm]
+    if right - left < 0.05 or bottom - top < 0.05:
+        raise RuntimeError("Нижняя область слишком маленькая.")
+    plan.game_crop_norm = [left, top, right, bottom]
+    write_json(
+        highlight_dir / SHORT_CANDIDATES_FILE,
+        {"candidates": [item.to_dict() for item in plans]},
+    )
+    return plan
+
+
+def ensure_short_candidate_frame(highlight_dir: Path, rank: int) -> Path:
+    plans = load_short_candidates(highlight_dir)
+    plan = next((p for p in plans if p.rank == int(rank)), None)
+    if plan is None or plan.story is None:
+        raise RuntimeError(f"Нет кандидата шортса #{rank}.")
+    frames = highlight_dir / "short_candidate_frames"
+    frames.mkdir(parents=True, exist_ok=True)
+    frame = frames / f"{int(rank):02d}.jpg"
+    if frame.is_file() and frame.stat().st_size > 2000:
+        return frame
+    work = highlight_dir.parent
+    source = work / "source.mp4"
+    if is_valid_video(source):
+        extract_frame(source, frame, plan.story.start + min(2.0, plan.story.duration / 3))
+        return frame
+    sample = frames / f"{int(rank):02d}.mp4"
+    from highlight.youtube import download_section
+
+    download_section(
+        plan.stream_url
+        or f"https://www.youtube.com/watch?v={plan.video_id or work.name}",
+        sample,
+        plan.story.start,
+        min(plan.story.end, plan.story.start + 8.0),
+        height=360,
+        source_cache=None,
+    )
+    extract_frame(sample, frame, min(2.0, max(0.3, plan.story.duration / 3)))
+    return frame
+
+
+def generate_short_candidates(
+    highlight_dir: Path,
+    *,
+    highlight: HighlightMeta,
+    utterances: list[Utterance],
+    uploader: str = "",
+    fresh: bool = False,
+    min_start: float = 0.0,
+    on_progress: ProgressCb = None,
+) -> list[ShortPlan]:
+    existing = [] if fresh else load_short_candidates(highlight_dir)
+    if existing:
+        if on_progress:
+            on_progress(f"TOP-{len(existing)} моментов из {SHORT_CANDIDATES_FILE}")
+        return existing
+    if on_progress:
+        on_progress("Gemini выбирает TOP-10 моментов для шортсов…")
+    plans = pick_short_candidates(
+        highlight,
+        utterances,
+        uploader=uploader,
+        count=10,
+        min_start=min_start,
+    )
+    write_json(
+        highlight_dir / SHORT_CANDIDATES_FILE,
+        {"candidates": [plan.to_dict() for plan in plans]},
+    )
+    if on_progress:
+        on_progress(f"кандидатов для ручного выбора: {len(plans)}")
+    return plans
+
+
+def generate_stream_short_candidates(
+    output_root: Path,
+    *,
+    stream_id: str = "",
+    url: str = "",
+    fresh: bool = False,
+    on_progress: ProgressCb = None,
+) -> tuple[str, list[ShortPlan]]:
+    """Analyze/reuse the whole stream and rank shorts without building a highlight."""
+    from highlight.config import (
+        ASR_DEVICE_DEFAULT,
+        DEFAULT_ASR,
+        WHISPER_MODEL_DEFAULT,
+    )
+    from highlight.pipeline import _load_utterances as load_pipeline_utterances
+    from highlight.topics import (
+        filter_candidates,
+        find_avoid_topics_file,
+        find_skip_topics_file,
+        load_avoid_topics,
+        load_skip_topics,
+    )
+    from highlight.transcript import tag_speech_kinds
+    from highlight.youtube import extract_meta, video_id_from_url
+
+    sid = (stream_id or video_id_from_url(url or "") or "").strip()
+    work = output_root.resolve() / sid if sid else None
+    meta_raw: dict[str, Any] = {}
+    if work is not None and (work / "meta.json").is_file():
+        try:
+            meta_raw = json.loads((work / "meta.json").read_text(encoding="utf-8"))
+        except Exception:
+            meta_raw = {}
+
+    info: dict[str, Any] = {}
+    if not meta_raw:
+        if not url:
+            raise RuntimeError("Нужна ссылка на YouTube для нового стрима.")
+        if on_progress:
+            on_progress("метаданные YouTube…")
+        video, info = extract_meta(url)
+        sid = video.id
+        work = output_root.resolve() / sid
+        work.mkdir(parents=True, exist_ok=True)
+        meta_raw = asdict(video)
+        write_json(work / "meta.json", meta_raw)
+    assert work is not None
+    url = url or str(meta_raw.get("webpage_url") or meta_raw.get("url") or "")
+    if not url:
+        url = f"https://www.youtube.com/watch?v={sid}"
+
+    try:
+        utterances = _load_utterances(work)
+    except RuntimeError:
+        if not info:
+            video, info = extract_meta(url)
+        else:
+            from highlight.models import VideoMeta
+
+            video = VideoMeta(
+                id=sid,
+                title=str(meta_raw.get("title") or sid),
+                duration=float(meta_raw.get("duration") or 0),
+                url=url,
+                uploader=str(meta_raw.get("uploader") or ""),
+                webpage_url=str(meta_raw.get("webpage_url") or url),
+            )
+        if on_progress:
+            on_progress("ASR стрима (готовые чанки будут переиспользованы)…")
+        utterances = load_pipeline_utterances(
+            url,
+            video,
+            info,
+            work,
+            from_cache=True,
+            asr=DEFAULT_ASR,
+            whisper_model=WHISPER_MODEL_DEFAULT,
+            device=ASR_DEVICE_DEFAULT,
+        )
+    utterances = tag_speech_kinds(utterances)
+    write_json(work / "utterances.json", [asdict(u) for u in utterances])
+
+    skip_topics = load_skip_topics(find_skip_topics_file(work, None))
+    avoid_topics = load_avoid_topics(find_avoid_topics_file(work, None))
+    candidates_path = work / "candidates.json"
+    candidates: list[Candidate] = []
+    if candidates_path.is_file():
+        try:
+            rows = json.loads(candidates_path.read_text(encoding="utf-8"))
+            candidates = [
+                Candidate(**{k: v for k, v in row.items() if k in Candidate.__dataclass_fields__})
+                for row in rows
+                if isinstance(row, dict)
+            ]
+        except Exception:
+            candidates = []
+    if not candidates:
+        if on_progress:
+            on_progress("Gemini анализирует весь стрим по окнам…")
+        candidates = map_candidates(
+            utterances,
+            on_progress=(
+                (lambda current, total: on_progress(f"окно {current}/{total}"))
+                if on_progress
+                else None
+            ),
+            skip_topics=skip_topics,
+            avoid_topics=avoid_topics,
+        )
+        write_json(candidates_path, [asdict(c) for c in candidates])
+    candidates, _ = filter_candidates(
+        candidates, utterances, skip_topics, avoid_topics
+    )
+    clips = [clip_from_candidate(c) for c in candidates]
+    if not clips:
+        raise RuntimeError("Во всём стриме не найдено моментов для шортсов.")
+    synthetic = HighlightMeta(
+        mode="mix",
+        title=str(meta_raw.get("title") or sid),
+        title_alt=[],
+        cover_lines=[],
+        description="",
+        tags=[],
+        thumbnail_start=0.0,
+        clips=clips,
+        video_id=sid,
+        source_title=str(meta_raw.get("title") or sid),
+    )
+    highlight_dir = work / "highlight"
+    highlight_dir.mkdir(parents=True, exist_ok=True)
+    plans = generate_short_candidates(
+        highlight_dir,
+        highlight=synthetic,
+        utterances=utterances,
+        uploader=str(meta_raw.get("uploader") or ""),
+        fresh=True,
+        min_start=0.0,
+        on_progress=on_progress,
+    )
+    first_story = plans[0].story if plans else None
+    webcam_sample = work / "media_shortlist_360p" / "cut" / "clip_000.mp4"
+    if first_story is not None and not is_valid_video(webcam_sample):
+        try:
+            from highlight.youtube import download_section
+
+            if on_progress:
+                on_progress("скачиваю короткий кадр-образец для ручной вебки…")
+            download_section(
+                url,
+                webcam_sample,
+                first_story.start,
+                min(first_story.end, first_story.start + 12.0),
+                height=360,
+                source_cache=None,
+            )
+        except Exception as exc:
+            if on_progress:
+                on_progress(f"образец вебки не скачался: {exc}")
+    return sid, plans
+
+
+def iter_short_dirs(highlight_dir: Path) -> list[Path]:
+    highlight_dir = highlight_dir.resolve()
+    dirs: list[Path] = []
+    seen: set[Path] = set()
+    for row in load_shorts_index(highlight_dir):
+        path = (highlight_dir / str(row["dir"])).resolve()
+        if path in seen:
+            continue
+        seen.add(path)
+        dirs.append(path)
+    hero = (highlight_dir / "short").resolve()
+    if hero.is_dir() and hero not in seen:
+        dirs.insert(0, hero)
+    return dirs
+
+
 def sync_short_highlight_link(highlight_dir: Path, yt_id: str) -> Path | None:
-    """Rewrite short/title.txt + short.json with the uploaded highlight URL."""
+    """Rewrite every short title.txt + short.json with the uploaded highlight URL."""
     highlight_dir = highlight_dir.resolve()
     vid = _parse_youtube_id(yt_id)
     if not vid:
         return None
     save_highlight_youtube_id(highlight_dir, vid)
-    short_dir = highlight_dir / "short"
+    last: Path | None = None
+    for short_dir in iter_short_dirs(highlight_dir):
+        hit = _sync_one_short_link(short_dir, vid)
+        if hit is not None:
+            last = hit
+    return last
+
+
+def _sync_one_short_link(short_dir: Path, vid: str) -> Path | None:
     plan_path = short_dir / "short.json"
     title_path = short_dir / "title.txt"
     if not plan_path.is_file() and not title_path.is_file():
@@ -136,53 +491,236 @@ def build_short(
     clip_paths: list[Path] | None = None,
     uploader: str = "",
     highlight_yt_id: str | None = None,
+    selected_ranks: list[int] | None = None,
     on_progress: ProgressCb = None,
 ) -> Path:
-    """Create or rebuild a 9:16 short next to the highlight."""
+    """Build all shorts; return the rank-1 output path (or title.txt if skip_download)."""
+    paths = build_shorts(
+        highlight_dir,
+        work=work,
+        url=url,
+        quality=quality,
+        fresh=fresh,
+        keep_plan=keep_plan,
+        skip_download=skip_download,
+        no_cover=no_cover,
+        highlight=highlight,
+        utterances=utterances,
+        clip_paths=clip_paths,
+        uploader=uploader,
+        highlight_yt_id=highlight_yt_id,
+        selected_ranks=selected_ranks,
+        on_progress=on_progress,
+    )
+    if not paths:
+        raise RuntimeError("Шортсы не собрались.")
+    return paths[0]
+
+
+def build_shorts(
+    highlight_dir: Path,
+    *,
+    work: Path | None = None,
+    url: str | None = None,
+    quality: int = 1080,
+    fresh: bool = False,
+    keep_plan: bool = False,
+    skip_download: bool = False,
+    no_cover: bool = False,
+    highlight: HighlightMeta | None = None,
+    utterances: list[Utterance] | None = None,
+    clip_paths: list[Path] | None = None,
+    uploader: str = "",
+    highlight_yt_id: str | None = None,
+    selected_ranks: list[int] | None = None,
+    on_progress: ProgressCb = None,
+) -> list[Path]:
+    """Create or rebuild 1–4 vertical shorts next to the highlight."""
     highlight_dir = highlight_dir.resolve()
     work = (work or highlight_dir.parent).resolve()
-    meta = highlight or _load_highlight_meta(highlight_dir)
+    if highlight is not None:
+        meta = highlight
+    elif (highlight_dir / "highlight.json").is_file():
+        meta = _load_highlight_meta(highlight_dir)
+    elif selected_ranks is not None:
+        available = load_short_candidates(highlight_dir)
+        selected_clips = [p.story for p in available if p.story is not None]
+        raw_meta: dict[str, Any] = {}
+        try:
+            raw_meta = json.loads((work / "meta.json").read_text(encoding="utf-8"))
+        except Exception:
+            pass
+        meta = HighlightMeta(
+            mode="mix",
+            title=str(raw_meta.get("title") or work.name),
+            title_alt=[],
+            cover_lines=[],
+            description="",
+            tags=[],
+            thumbnail_start=0.0,
+            clips=selected_clips,
+            video_id=work.name,
+            source_title=str(raw_meta.get("title") or work.name),
+        )
+    else:
+        meta = _load_highlight_meta(highlight_dir)
     if not meta.clips:
         raise RuntimeError(f"Пустой highlight.json в {highlight_dir}")
-    short_dir = highlight_dir / "short"
-    short_dir.mkdir(parents=True, exist_ok=True)
-    plan_path = short_dir / "short.json"
     video_id = meta.video_id or work.name
     meta.video_id = video_id
     stream_url = url or f"https://www.youtube.com/watch?v={video_id}"
-
     if keep_plan:
         fresh = False
-    plan: ShortPlan | None = None
-    if not fresh and plan_path.is_file():
-        try:
-            plan = ShortPlan.from_dict(json.loads(plan_path.read_text(encoding="utf-8")))
-            if on_progress:
-                on_progress("план шортса из short.json")
-        except Exception:
-            plan = None
-    if plan is None:
-        uts = utterances if utterances is not None else _load_utterances(work)
+    if selected_ranks is not None:
+        wanted = {max(1, int(rank)) for rank in selected_ranks}
+        candidates = [p for p in load_short_candidates(highlight_dir) if p.rank in wanted]
+        plans = []
+        for output_rank, candidate in enumerate(candidates, 1):
+            plan = deepcopy(candidate)
+            plan.rank = output_rank
+            plan.video_id = video_id
+            plan.stream_url = stream_url
+            plans.append(plan)
+        if not plans:
+            raise RuntimeError("Отметьте хотя бы один момент из TOP-10.")
+        if load_manual_webcam_box(highlight_dir, (1000, 1000)) is None:
+            raise RuntimeError(
+                "Сначала загрузите кадр, выделите вебку и нажмите «Сохранить область»."
+            )
+        quality = 1080
         if on_progress:
-            on_progress("Gemini выбирает story-затравку…")
-        plan = pick_short_moment(meta, uts, uploader=uploader)
+            on_progress(f"выбрано вручную: {len(plans)}, сборка только 1080p")
+    else:
+        plans = _load_or_pick_plans(
+            highlight_dir,
+            meta,
+            work=work,
+            utterances=utterances,
+            uploader=uploader,
+            video_id=video_id,
+            stream_url=stream_url,
+            fresh=fresh,
+            on_progress=on_progress,
+        )
+    if not plans:
+        raise RuntimeError("В хайлайте нет хуков и story — шортс собирать не из чего.")
+    write_shorts_index(highlight_dir, plans)
+    yt_id = resolve_highlight_yt_id(highlight_dir, highlight_yt_id)
+    if yt_id and on_progress:
+        on_progress(f"ссылка на хайлайт: https://youtu.be/{yt_id}")
+    keep_ranks = {p.rank for p in plans}
+    extras = highlight_dir / "shorts"
+    if extras.is_dir() and fresh:
+        for child in extras.iterdir():
+            if child.is_dir() and child.name.isdigit() and int(child.name) not in keep_ranks:
+                shutil.rmtree(child, ignore_errors=True)
+    outs: list[Path] = []
+    for plan in plans:
+        dest = short_dir_for_rank(highlight_dir, plan.rank)
+        if on_progress:
+            hooks_tag = "хуки+" if plan.include_hooks else "без хуков "
+            on_progress(f"шортс {plan.rank}/{len(plans)} {hooks_tag}«{plan.title}»")
+        outs.append(
+            _build_one_short(
+                dest,
+                plan,
+                highlight_dir=highlight_dir,
+                highlight=meta,
+                work=work,
+                url=stream_url,
+                quality=quality,
+                skip_download=skip_download,
+                no_cover=no_cover,
+                clip_paths=clip_paths,
+                utterances=utterances,
+                yt_id=yt_id,
+                on_progress=on_progress,
+            )
+        )
+    return outs
+
+
+def _load_or_pick_plans(
+    highlight_dir: Path,
+    meta: HighlightMeta,
+    *,
+    work: Path,
+    utterances: list[Utterance] | None,
+    uploader: str,
+    video_id: str,
+    stream_url: str,
+    fresh: bool,
+    on_progress: ProgressCb,
+) -> list[ShortPlan]:
+    if not fresh:
+        loaded = _plans_from_disk(highlight_dir)
+        if loaded:
+            if on_progress:
+                on_progress(f"план {len(loaded)} шортс(ов) из shorts.json / short.json")
+            return loaded
+    uts = utterances if utterances is not None else _load_utterances(work)
+    if on_progress:
+        on_progress("Gemini выбирает 1–4 супер-шортса…")
+    plans = pick_short_moments(meta, uts, uploader=uploader)
+    for plan in plans:
         plan.video_id = video_id
         plan.stream_url = stream_url
         plan.source_title = plan.source_title or meta.source_title
-        write_json(plan_path, plan.to_dict())
         if on_progress:
             story_s = f"{plan.story.duration:.1f}s" if plan.story else "нет"
-            on_progress(
-                f"хуки {plan.hooks_sec:.1f}s + story {story_s} "
-                f"(бюджет {plan.remain_sec:.1f}s)"
-            )
-    if not plan.hooks and plan.story is None:
-        raise RuntimeError("В хайлайте нет хуков и story — шортс собирать не из чего.")
+            kind = "хуки+" if plan.include_hooks else "story"
+            on_progress(f"  #{plan.rank} {kind} story {story_s} «{plan.title}»")
+    return [p for p in plans if p.hooks or p.story is not None]
 
+
+def _plans_from_disk(highlight_dir: Path) -> list[ShortPlan]:
+    index = load_shorts_index(highlight_dir)
+    plans: list[ShortPlan] = []
+    for row in index:
+        path = highlight_dir / str(row["dir"]) / "short.json"
+        if not path.is_file():
+            continue
+        try:
+            plan = ShortPlan.from_dict(json.loads(path.read_text(encoding="utf-8")))
+        except Exception:
+            continue
+        plan.rank = int(row.get("rank") or plan.rank or 1)
+        plans.append(plan)
+    if plans:
+        return plans
+    hero = highlight_dir / "short" / "short.json"
+    if hero.is_file():
+        try:
+            plan = ShortPlan.from_dict(json.loads(hero.read_text(encoding="utf-8")))
+            plan.rank = 1
+            return [plan]
+        except Exception:
+            return []
+    return []
+
+
+def _build_one_short(
+    short_dir: Path,
+    plan: ShortPlan,
+    *,
+    highlight_dir: Path,
+    highlight: HighlightMeta,
+    work: Path,
+    url: str,
+    quality: int,
+    skip_download: bool,
+    no_cover: bool,
+    clip_paths: list[Path] | None,
+    utterances: list[Utterance] | None,
+    yt_id: str,
+    on_progress: ProgressCb,
+) -> Path:
+    short_dir.mkdir(parents=True, exist_ok=True)
+    plan_path = short_dir / "short.json"
+    if not plan.hooks and plan.story is None:
+        raise RuntimeError(f"Пустой план шортса #{plan.rank}")
     plan.cta = _resolve_hook_text(plan)
     plan.cta_place = "seam"
-
-    yt_id = resolve_highlight_yt_id(highlight_dir, highlight_yt_id)
     plan.description = apply_short_highlight_link(plan.description or "", yt_id)
     write_json(plan_path, plan.to_dict())
     title_path = short_dir / "title.txt"
@@ -190,26 +728,22 @@ def build_short(
         format_title_file(plan.title, [], plan.description or SHORT_HASHTAGS),
         encoding="utf-8",
     )
-    if yt_id and on_progress:
-        on_progress(f"ссылка на хайлайт: https://youtu.be/{yt_id}")
     if skip_download:
         if on_progress:
-            on_progress("--skip-download: short.json и title.txt, видео не собираю")
+            on_progress(f"--skip-download: {short_dir.name}/short.json и title.txt")
         return title_path
-
     land = _prepare_landscape_clips(
         short_dir,
         plan,
-        highlight=meta,
+        highlight=highlight,
         work=work,
-        url=stream_url,
+        url=url,
         quality=quality,
         clip_paths=clip_paths,
         on_progress=on_progress,
     )
     if not land:
-        raise RuntimeError("Нет исходников для шортса (хуки/story).")
-
+        raise RuntimeError(f"Нет исходников для шортса #{plan.rank} (хуки/story).")
     uts_for_cap = utterances
     if uts_for_cap is None:
         try:
@@ -220,7 +754,7 @@ def build_short(
         land,
         short_dir,
         highlight_dir=highlight_dir,
-        highlight=meta,
+        highlight=highlight,
         work=work,
         plan=plan,
         utterances=uts_for_cap,
@@ -231,7 +765,7 @@ def build_short(
             out,
             short_dir / "cover.jpg",
             plan,
-            mode=meta.mode,
+            mode=highlight.mode,
             on_progress=on_progress,
         )
     if on_progress:
@@ -304,28 +838,29 @@ def _prepare_landscape_clips(
     out: list[Path] = []
     media_cut = _media_cut_dir(work)
     hook_n = 0
-    for i, clip in enumerate(highlight.clips):
-        if clip.kind != "hook":
-            continue
-        dest = clips_dir / f"hook_{hook_n:03d}.mp4"
-        hook_n += 1
-        src = None
-        if clip_paths and i < len(clip_paths) and is_valid_video(clip_paths[i]):
-            src = clip_paths[i]
-        elif media_cut is not None:
-            cand = media_cut / f"clip_{i:03d}.mp4"
-            if is_valid_video(cand):
-                src = cand
-        if src is not None:
-            if dest.resolve() != src.resolve():
-                if not is_valid_video(dest) or abs(_probe_duration(dest) - clip.duration) > 0.12:
-                    shutil.copy2(src, dest)
+    if plan.include_hooks:
+        for i, clip in enumerate(highlight.clips):
+            if clip.kind != "hook":
+                continue
+            dest = clips_dir / f"hook_{hook_n:03d}.mp4"
+            hook_n += 1
+            src = None
+            if clip_paths and i < len(clip_paths) and is_valid_video(clip_paths[i]):
+                src = clip_paths[i]
+            elif media_cut is not None:
+                cand = media_cut / f"clip_{i:03d}.mp4"
+                if is_valid_video(cand):
+                    src = cand
+            if src is not None:
+                if dest.resolve() != src.resolve():
+                    if not is_valid_video(dest) or abs(_probe_duration(dest) - clip.duration) > 0.12:
+                        shutil.copy2(src, dest)
+                out.append(dest)
+                continue
+            if on_progress:
+                on_progress(f"качаю хук {hook_n}…")
+            _download_clip(url, clip, dest, work=work, quality=quality)
             out.append(dest)
-            continue
-        if on_progress:
-            on_progress(f"качаю хук {hook_n}…")
-        _download_clip(url, clip, dest, work=work, quality=quality)
-        out.append(dest)
 
     if plan.story is not None:
         dest = clips_dir / "story.mp4"
@@ -497,6 +1032,7 @@ def _compose_vertical(
     top_h = _webcam_top_h(canonical, sw0, sh0)
     bot_h = SHORT_H - top_h
     boxes["_top_h"] = top_h
+    boxes["_game_crop_norm"] = list(plan.game_crop_norm or [])
     if on_progress:
         on_progress(f"шапка вебки {SHORT_W}×{top_h} (шов y={top_h})")
 
@@ -531,6 +1067,7 @@ def _compose_vertical(
             duration=take if take < dur - 0.05 else None,
             top_h=top_h,
             bot_h=bot_h,
+            game_crop_norm=plan.game_crop_norm,
         )
         if is_valid_video(dest):
             parts.append(dest)
@@ -602,22 +1139,47 @@ def _compose_vertical(
     return out
 
 
-def _legacy_highlight_cta(text: str) -> bool:
-    blob = (text or "").casefold()
-    if "хайлайт" not in blob and "highlight" not in blob:
-        return False
-    return "описан" in blob or "ссылк" in blob or "описании" in blob
+def _bad_short_cta(text: str) -> bool:
+    blob = (text or "").casefold().replace("ё", "е")
+    banned = (
+        "на канале",
+        "больше истор",
+        "полный хайлайт",
+        "продолжение в",
+        "ссылк",
+        "подпиш",
+        "досмотр",
+        "до конца",
+        "не переключ",
+        "на стрим",
+        "заходи",
+        "заходите",
+        "приходи",
+        "приходите",
+        "загляни",
+        "загляните",
+        "переходи",
+        "переходите",
+        "смотри ",
+        "смотрите ",
+        "подписывай",
+        "подпишись",
+        "нажми",
+        "жми",
+    )
+    return any(phrase in blob for phrase in banned)
 
 
 def _resolve_hook_text(plan: ShortPlan) -> str:
     raw = (plan.cta or "").strip()
-    if raw and not _legacy_highlight_cta(raw):
+    if raw and not _bad_short_cta(raw):
         return raw
     lines = [str(x).strip() for x in (plan.cover_lines or []) if str(x).strip()]
-    if lines:
-        return " ".join(lines[:2])
+    cover_text = " ".join(lines[:2])
+    if cover_text and not _bad_short_cta(cover_text):
+        return cover_text
     title = (plan.title or "").strip()
-    if title:
+    if title and not _bad_short_cta(title):
         return title
     return SHORT_CTA_DEFAULT
 
@@ -646,7 +1208,7 @@ def _burn_short_cta(
     if tmp.exists():
         tmp.unlink()
     if on_progress:
-        on_progress(f"надпись «{text}» на стыке вебки")
+        on_progress(f"надпись «{text}» под вебкой, сверху игрового кадра")
     proc = run_cmd(
         [
             ffmpeg,
@@ -795,11 +1357,19 @@ def _render_vertical_clip(
     duration: float | None,
     top_h: int,
     bot_h: int,
+    game_crop_norm: list[float] | None = None,
 ) -> None:
     from highlight.config import run_cmd
 
     sw, sh = _probe_wh(src)
-    fc = _vertical_filter(sw, sh, box, top_h=top_h, bot_h=bot_h)
+    fc = _vertical_filter(
+        sw,
+        sh,
+        box,
+        top_h=top_h,
+        bot_h=bot_h,
+        game_crop_norm=game_crop_norm,
+    )
     argv = [ffmpeg, "-y", "-hide_banner", "-loglevel", "error"]
     if duration is not None:
         argv += ["-t", f"{max(0.4, duration):.3f}"]
@@ -826,14 +1396,26 @@ def _vertical_filter(
     *,
     top_h: int,
     bot_h: int,
+    game_crop_norm: list[float] | None = None,
 ) -> str:
     if box is None:
+        if game_crop_norm and len(game_crop_norm) == 4:
+            gx, gy, gw, gh = _norm_game_crop(game_crop_norm, sw, sh)
+            bottom = (
+                f"[s2]crop={gw}:{gh}:{gx}:{gy},"
+                f"scale={SHORT_W}:{bot_h}:force_original_aspect_ratio=increase,"
+                f"crop={SHORT_W}:{bot_h},setsar=1,format=yuv420p[bot];"
+            )
+        else:
+            bottom = (
+                f"[s2]scale={SHORT_W}:{bot_h}:force_original_aspect_ratio=increase,"
+                f"crop={SHORT_W}:{bot_h},setsar=1,format=yuv420p[bot];"
+            )
         return (
             f"[0:v]split=2[s1][s2];"
             f"[s1]scale={SHORT_W}:{top_h}:force_original_aspect_ratio=increase,"
             f"crop={SHORT_W}:{top_h},setsar=1,format=yuv420p[top];"
-            f"[s2]scale={SHORT_W}:{bot_h}:force_original_aspect_ratio=increase,"
-            f"crop={SHORT_W}:{bot_h},setsar=1,format=yuv420p[bot];"
+            f"{bottom}"
             f"[top][bot]vstack=inputs=2,format=yuv420p[vout]"
         )
     l, t, r, b = _clamp_box(box, sw, sh)
@@ -845,7 +1427,12 @@ def _vertical_filter(
         cam_h = _even(sh - cam_y)
     if cam_w < 8 or cam_h < 8:
         return _vertical_filter(sw, sh, None, top_h=top_h, bot_h=bot_h)
-    gx, gy, gw, gh = _game_crop((cam_x, cam_y, cam_x + cam_w, cam_y + cam_h), sw, sh)
+    if game_crop_norm and len(game_crop_norm) == 4:
+        gx, gy, gw, gh = _norm_game_crop(game_crop_norm, sw, sh)
+    else:
+        gx, gy, gw, gh = _game_crop(
+            (cam_x, cam_y, cam_x + cam_w, cam_y + cam_h), sw, sh
+        )
     return (
         f"[0:v]split=2[s1][s2];"
         f"[s1]crop={cam_w}:{cam_h}:{cam_x}:{cam_y},"
@@ -856,6 +1443,19 @@ def _vertical_filter(
         f"crop={SHORT_W}:{bot_h},setsar=1,format=yuv420p[bot];"
         f"[top][bot]vstack=inputs=2,format=yuv420p[vout]"
     )
+
+
+def _norm_game_crop(
+    norm: list[float], sw: int, sh: int
+) -> tuple[int, int, int, int]:
+    left, top, right, bottom = [max(0.0, min(1.0, float(x))) for x in norm[:4]]
+    x = max(0, min(sw - 2, int(round(left * sw))))
+    y = max(0, min(sh - 2, int(round(top * sh))))
+    w = _even(max(2, int(round((right - left) * sw))))
+    h = _even(max(2, int(round((bottom - top) * sh))))
+    w = min(w, _even(sw - x))
+    h = min(h, _even(sh - y))
+    return x, y, max(2, w), max(2, h)
 
 
 def _webcam_top_h(

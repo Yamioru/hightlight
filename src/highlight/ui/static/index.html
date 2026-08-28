@@ -4,7 +4,7 @@
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <title>Highlight</title>
-  <link rel="stylesheet" href="/static/app.css">
+  <link rel="stylesheet" href="/static/app.css?v=20260827-auto-duration">
 </head>
 <body>
   <header class="top">
@@ -43,7 +43,7 @@
     <main class="main">
       <section class="card" id="assembleCard">
         <h2>Собрать хайлайт</h2>
-        <p class="lede">Вставьте ссылку на стрим и нажмите «Собрать». Кодек видео — <strong>GPU / CPU</strong> сверху: если NVENC ломает склейку, переключите на CPU. Если открыт старый проект — <strong>Новый</strong> слева (или клик по логотипу) сбросит выбор.</p>
+        <p class="lede">Вставьте ссылку на стрим и нажмите «Собрать». Gemini стремится примерно к <strong>25 минутам</strong>, но сам выбирает длину готового видео от <strong>20 до 30 минут</strong>: при нехватке сильных моментов ролик будет короче. Кодек видео — <strong>GPU / CPU</strong> сверху.</p>
         <label>Ссылка на стрим
           <input id="runUrl" type="url" placeholder="https://www.youtube.com/watch?v=…">
         </label>
@@ -54,38 +54,29 @@
               <option value="1080" selected>1080 финал</option>
             </select>
           </label>
-          <label>Минут
-            <input id="runDuration" type="number" min="24" max="31" value="28">
-          </label>
         </div>
         <div class="checks">
           <label><input type="checkbox" id="runKeepPlan"> keep-plan (те же таймкоды, пересобрать видео)</label>
           <label><input type="checkbox" id="runFromCache"> from-cache (не качать / не ASR заново)</label>
-          <label><input type="checkbox" id="runNoShort"> без шортса</label>
+          <label><input type="checkbox" id="runNoShort"> без TOP-10 для шортсов</label>
         </div>
-        <button type="button" class="primary" id="btnRun">Собрать</button>
+        <div class="actions">
+          <button type="button" class="primary" id="btnRun">Собрать хайлайт</button>
+          <button type="button" id="btnShortlistUrl">Только TOP-10 шортсов</button>
+        </div>
       </section>
 
       <section class="card dim" id="shortCard">
-        <h2>Шортс</h2>
-        <p class="lede">Вертикаль ≤59 с: те же хуки + story-затравка. Нужен готовый highlight.json. Собираются оба файла: плашка-крючок и версия с крупными словами речи.</p>
-        <div class="row">
-          <label>Качество
-            <select id="shortQuality">
-              <option value="240">240</option>
-              <option value="1080" selected>1080</option>
-            </select>
-          </label>
-          <label>Id залитого хайлайта
-            <input id="shortHighlightId" type="text" placeholder="N8S7JqvzZio — не id стрима">
-          </label>
-        </div>
-        <div class="checks">
-          <label><input type="checkbox" id="shortFresh"> заново выбрать story (fresh)</label>
-          <label><input type="checkbox" id="shortSkipDl"> только title.txt, без видео</label>
-        </div>
+        <h2>TOP-10 моментов для шортсов</h2>
+        <p class="lede">Список можно собрать отдельно по всему стриму — готовый хайлайт и его превью не нужны. Отметьте моменты, затем вручную выделите вебку: выбранные шортсы соберутся сразу в 1080p.</p>
+        <button type="button" id="btnShortlistProject">Собрать заново по всему стриму</button>
+        <div id="shortCandidates" class="short-candidates"></div>
+        <p class="hint" id="shortCandidatesEmpty">Сначала соберите 240p-превью, чтобы Gemini подготовил TOP-10.</p>
+        <label>Id залитого хайлайта
+          <input id="shortHighlightId" type="text" placeholder="N8S7JqvzZio — не id стрима">
+        </label>
         <div class="actions">
-          <button type="button" class="primary" id="btnShort">Собрать шортс</button>
+          <button type="button" class="primary" id="btnShort" disabled>Собрать выбранные в 1080p</button>
         </div>
 
         <h3>Вебка</h3>
@@ -112,7 +103,7 @@
 
       <section class="card dim" id="ytCard">
         <h2>YouTube</h2>
-        <p class="lede">Загрузка <strong>только по кнопке</strong>, с подтверждением. После заливки — title, теги, переводы, обложка.</p>
+        <p class="lede">«Загрузить хайлайт» ставит хайлайт и все шортсы в сетку МСК (private → public в слот). Одиночные кнопки шортса — сразу, без расписания. После заливки — title, теги, переводы, обложка.</p>
         <div class="actions">
           <button type="button" id="btnYtLogin">Войти в канал</button>
           <button type="button" class="ghost" id="btnYtRefresh">Обновить список роликов</button>
@@ -177,16 +168,37 @@
   <section class="log-panel">
     <div class="log-head">
       <strong id="logTitle">Лог</strong>
-      <span class="muted" id="logStatus">нет задачи</span>
+      <div class="log-actions">
+        <span class="muted" id="logStatus">нет задачи</span>
+        <button type="button" class="danger compact" id="btnJobCancel" hidden>Остановить</button>
+        <button type="button" class="danger compact" id="btnJobForceCancel" hidden>Остановить сейчас</button>
+        <button type="button" class="compact" id="btnJobResume" hidden>Продолжить с последней точки</button>
+      </div>
     </div>
     <pre id="log" class="log"></pre>
   </section>
+
+  <dialog id="cropDlg">
+    <form method="dialog" class="modal crop-modal">
+      <h2 id="cropTitle">Нижняя область шортса</h2>
+      <p class="lede">Перетащите готовую рамку на нужную часть игрового кадра. Размер рамки уже соответствует нижней части шортса.</p>
+      <div class="crop-stage" id="cropStage">
+        <img id="cropImg" alt="Кадр шортса">
+        <div id="cropRect" class="crop-rect"></div>
+      </div>
+      <menu>
+        <button type="submit" value="cancel">Отмена</button>
+        <button type="button" class="primary" id="btnCropSave">Сохранить область</button>
+      </menu>
+    </form>
+  </dialog>
 
   <dialog id="confirmDlg">
     <form method="dialog" class="modal">
       <h2 id="confirmTitle">Загрузить на YouTube?</h2>
       <p id="confirmText" class="lede"></p>
-      <p class="warn">Само ничего не заливается. Это отправит mp4 на канал выбранной приватностью.</p>
+      <div id="confirmSchedule" class="sched" hidden></div>
+      <p class="warn" id="confirmWarn">Само ничего не заливается. Это отправит mp4 на канал выбранной приватностью.</p>
       <menu>
         <button type="submit" value="cancel">Отмена</button>
         <button type="submit" value="ok" class="danger" id="confirmOk">Загрузить</button>
@@ -194,6 +206,6 @@
     </form>
   </dialog>
 
-  <script src="/static/app.js"></script>
+  <script src="/static/app.js?v=20260827-auto-duration"></script>
 </body>
 </html>

@@ -153,7 +153,7 @@ def render_short_cta_png(
     size: tuple[int, int] = (1080, 1920),
     seam_y: int | None = None,
 ) -> Path:
-    """Transparent 9:16 overlay: hook bar centered on the webcam/game seam."""
+    """Transparent 9:16 overlay: hook bar starts inside the gameplay area."""
     w, h = size
     overlay = Image.new("RGBA", (w, h), (0, 0, 0, 0))
     draw = ImageDraw.Draw(overlay)
@@ -179,7 +179,9 @@ def render_short_cta_png(
         top = h - 300 - bar_h
     else:
         split = seam_y if seam_y is not None else int(h * 0.42)
-        top = split - bar_h // 2
+        # Keep the text completely off the webcam: it sits just below the seam,
+        # at the very top of the lower gameplay panel.
+        top = split + 16
     top = max(0, min(top, h - bar_h))
     left = (w - bar_w) // 2
     draw.rectangle(
@@ -276,7 +278,9 @@ def _bar_text(
     bbox = dummy.textbbox((0, 0), text, font=font)
     tw = bbox[2] - bbox[0]
     x = max(24, (width - tw) // 2)
-    dummy.text((x, y), text, font=font, fill=(255, 255, 255, 255))
+    # Pillow's default text origin sits above the visible glyph bbox. Offset by
+    # bbox.top so `y` means the actual painted top and vertical padding is equal.
+    dummy.text((x, y - bbox[1]), text, font=font, fill=(255, 255, 255, 255))
 
 
 def _wrap(text: str, font: ImageFont.ImageFont, max_w: int) -> list[str]:

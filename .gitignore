@@ -2,6 +2,7 @@
 skip_topics.txt
 avoid_topics.txt
 youtube_tags.txt
+youtube_schedule.json
 .venv/
 venv/
 __pycache__/

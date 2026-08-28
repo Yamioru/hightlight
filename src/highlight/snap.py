@@ -537,7 +537,7 @@ def clamp_clip_overlaps(clips: list[HighlightClip]) -> list[HighlightClip]:
     out = [clips[0]]
     for clip in clips[1:]:
         prev = out[-1]
-        if clip.kind in BOOKEND_KINDS or prev.kind in BOOKEND_KINDS:
+        if clip.kind == "hook" or prev.kind == "hook":
             out.append(clip)
             continue
         if clip.start < prev.end:
@@ -546,6 +546,85 @@ def clamp_clip_overlaps(clips: list[HighlightClip]) -> list[HighlightClip]:
             continue
         out.append(clip)
     return out
+
+
+def enforce_non_hook_disjoint(
+    clips: list[HighlightClip],
+    utterances: list[Utterance],
+    *,
+    epsilon: float = 0.02,
+) -> list[HighlightClip]:
+    """Remove source-time repeats; cold-open hooks are the only exception.
+
+    Conflicting non-hook clips are trimmed at whole-utterance boundaries.
+    Greeting/farewell win over regular content. The returned list keeps the
+    editorial order (hooks → greeting → content → farewell).
+    """
+    if not clips:
+        return []
+
+    def priority(clip: HighlightClip) -> tuple[int, float]:
+        return (2 if clip.kind in {"greeting", "farewell"} else 1, clip.score)
+
+    def trim_start(clip: HighlightClip, boundary: float) -> bool:
+        candidates = [
+            u for u in utterances
+            if u.start >= boundary - epsilon and u.end <= clip.end + epsilon
+        ]
+        if not candidates:
+            return False
+        old = clip.start
+        clip.start = max(clip.start, candidates[0].start)
+        clip.edge_text = edge_text(utterances, clip.start, clip.end)
+        clip.edge_debug = {
+            **clip.edge_debug,
+            "dedupe_trim_start": [round(old, 3), round(clip.start, 3)],
+        }
+        return clip.duration >= 0.6
+
+    def trim_end(clip: HighlightClip, boundary: float) -> bool:
+        candidates = [
+            u for u in utterances
+            if u.start >= clip.start - epsilon and u.end <= boundary + epsilon
+        ]
+        if not candidates:
+            return False
+        old = clip.end
+        clip.end = min(clip.end, candidates[-1].end)
+        clip.edge_text = edge_text(utterances, clip.start, clip.end)
+        clip.edge_debug = {
+            **clip.edge_debug,
+            "dedupe_trim_end": [round(old, 3), round(clip.end, 3)],
+        }
+        return clip.duration >= 0.6
+
+    non_hooks = sorted(
+        (c for c in clips if c.kind != "hook"),
+        key=lambda c: (c.start, -priority(c)[0], -priority(c)[1]),
+    )
+    kept: list[HighlightClip] = []
+    dropped: set[int] = set()
+    for clip in non_hooks:
+        while kept and clip.start < kept[-1].end - epsilon:
+            prev = kept[-1]
+            if priority(clip) > priority(prev):
+                if trim_end(prev, clip.start):
+                    break
+                dropped.add(id(prev))
+                kept.pop()
+                continue
+            if trim_start(clip, prev.end):
+                break
+            dropped.add(id(clip))
+            break
+        if id(clip) not in dropped:
+            kept.append(clip)
+
+    allowed = {id(c) for c in kept}
+    return [
+        c for c in clips
+        if c.kind == "hook" or (id(c) in allowed and id(c) not in dropped)
+    ]
 
 
 def _overlap_ratio(a: HighlightClip, b: HighlightClip) -> float:

@@ -8,6 +8,7 @@ from google import genai
 from google.genai import types
 
 from highlight.config import (
+    BOOKEND_KINDS,
     FAREWELL_MAX_SEC,
     FAREWELL_WINDOW_SEC,
     GREETING_MAX_SEC,
@@ -16,6 +17,9 @@ from highlight.config import (
     HOOK_MIN_TOTAL,
     NEIGHBOR_GAP,
     SHORT_CONCAT_PAD,
+    SHORT_COUNT_MAX,
+    SHORT_COUNT_MIN,
+    SHORT_COUNT_PREF,
     SHORT_HASHTAGS,
     SHORT_MAX_SEC,
     SHORT_MIN_STORY_SEC,
@@ -149,21 +153,24 @@ HOOK_PROMPT = """Ты монтируешь холодное открытие х�
 {body}
 """
 
-SHORT_PROMPT = """Ты монтируешь YouTube Short (вертикальное видео ≤ {max_sec:.0f} с) из уже собранного хайлайта.
+SHORT_PROMPT = """Ты монтируешь набор YouTube Shorts из уже собранного хайлайта.
 
-Холодное открытие (хуки) УЖЕ в шортсе, {hooks_sec:.1f} с. Их нельзя удлинять и нельзя менять.
-После хуков нужен ОДИН кусок kind=story — затравка: зритель понимает, о чём речь, и хочет продолжение в полном хайлайте.
-Не бери funny/rage/clutch/drama — вспышки уже были в холодном старте.
+Выбери, сколько есть ПРЯМ супер-крутых отдельных шортсов по наполнению: минимум {count_min}, максимум {count_max}, лучше {count_pref}. Не дотягивай до трёх слабыми — лучше один огонь, чем три «норм». Каждый шортс — отдельный момент, зритель хочет досмотреть и открыть полный хайлайт.
+
+Rank 1 — самый сильный. У него в начале будет холодное открытие (хуки) {hooks_sec:.1f} с; на story останется ≈ {remain:.1f} с (минимум {min_story:.0f} с).
+Rank 2–4 — БЕЗ хуков, только story до {max_sec:.0f} с.
+
+Не бери funny/rage/clutch/drama как основу — вспышки уже в холодном старте rank 1.
 Не спойлери финал длинной истории. Мысль ЗАКОНЧЕНА (целые start_id–end_id), не обрыв на полуслове.
-Можно взять не начало истории, а пик / завязку / цельную интересную мысль ВНУТРИ выбранной story.
-Длина story ≈ {remain:.1f} с (минимум {min_story:.0f} с, максимум {remain:.1f} с). Только id из списка story.
+Можно взять не начало истории, а пик / завязку / цельную мысль ВНУТРИ выбранной story.
+Окна НЕ пересекаются (разные истории или разные куски). Только id из списка story.
 НЕ бери моменты из первых {skip_min:.0f} минут стрима — там часто вступление без вебки.
 
 Хайлайт: {source_title}
 Канал: {uploader}
 Title хайлайта: {hl_title}
 
-Хуки (уже в шортсе):
+Хуки (только у rank 1):
 {hooks_block}
 
 Story-клипы хайлайта и их реплики:
@@ -171,17 +178,57 @@ Story-клипы хайлайта и их реплики:
 
 Верни JSON:
 {{
-  "title": "заголовок шортса ≤ 100 символов, не копия title хайлайта",
-  "cover_lines": ["2–5 слов", "ещё 2–5 слов"],
-  "description": "2–4 коротких предложения без таймкодов, без глав и без URL (ссылку на хайлайт подставит монтаж). В конце хештеги, обязательно #Shorts",
-  "cta": "крючок НА ЭКРАН: 3–10 слов, интрига/панчлайн этого момента, можно CAPS и ?!. Без URL, без эмодзи, без «продолжение в хайлайте», без «ссылка в описании». Не копируй title дословно",
-  "cta_place": "seam",
-  "start_id": 120,
-  "end_id": 135,
-  "reason": "почему это хорошая затравка"
+  "shorts": [
+    {{
+      "rank": 1,
+      "title": "заголовок ≤ 100 символов, не копия title хайлайта",
+      "cover_lines": ["2–5 слов", "ещё 2–5 слов"],
+      "description": "2–4 коротких предложения без таймкодов, без глав и без URL (ссылку на хайлайт подставит монтаж). В конце хештеги, обязательно #Shorts",
+      "cta": "крючок НА ЭКРАН: 3–10 слов — интригующее предисловие, вопрос или обещание конкретного поворота ИМЕННО ЭТОГО момента. Не раскрывай панчлайн. Никаких обращённых к зрителю призывов: заходи, приходи, смотри, досмотри, переходи, подпишись, жми. Не приглашай на стрим или канал. Без рекламы, ссылок и эмодзи. Не копируй title",
+      "cta_place": "seam",
+      "start_id": 120,
+      "end_id": 135,
+      "reason": "почему это супер-шортс"
+    }}
+  ]
 }}
-cta_place: seam — полоска ровно на стыке вебки и игры (половина на вебка, половина ниже).
-cta — как на старых шортсах: «НЕ ПОВТОРЯЙТЕ ЭТО ДОМА!», «1000 IQ ГИГАМУВ?!», «ИГРА ПОДСТАВИЛА! ОНА ВСЁ СЛЫШАЛА!?».
+cta_place: seam — полоска ровно на стыке вебки и игры.
+cta должен создавать любопытство к ближайшим секундам: «ОН ДУМАЛ, ЭТО ОБЫЧНЫЙ ВЫБОР», «ОДНА ФРАЗА ВСЁ ИЗМЕНИЛА», «ПОЧЕМУ ИГРА ЭТО ПОЗВОЛИЛА?». Он описывает завязку момента, а не рекламирует другие видео.
+rank: 1 = лучший, дальше по убыванию силы.
+"""
+
+SHORT_CANDIDATES_PROMPT = """Ты выбираешь TOP-10 моментов для будущих YouTube Shorts.
+
+Нужны ровно {count} лучших НЕПЕРЕСЕКАЮЩИХСЯ моментов из готового хайлайта,
+по убыванию силы. Каждый момент должен быть самостоятельным, понятным без
+контекста и укладываться максимум в {max_sec:.0f} секунд. Не обрывай мысль.
+Используй только id реплик из перечисленных клипов. Не бери greeting/farewell.
+
+Хайлайт: {source_title}
+Канал: {uploader}
+Title хайлайта: {hl_title}
+
+Клипы и реплики:
+{stories_block}
+
+Верни JSON:
+{{
+  "shorts": [
+    {{
+      "rank": 1,
+      "title": "что произойдёт в шортсе, ≤100 символов",
+      "cover_lines": ["2–5 слов", "ещё 2–5 слов"],
+      "description": "2–4 предложения, в конце #Shorts",
+      "cta": "3–10 слов: интригующее предисловие или вопрос по содержанию этого момента, без раскрытия панчлайна. Запрещены любые призывы зрителю («заходи», «приходи», «смотри», «переходи», «подпишись», «жми»), приглашение на стрим/канал, хайлайт и ссылки",
+      "cta_place": "seam",
+      "start_id": 120,
+      "end_id": 135,
+      "reason": "почему момент входит в TOP-10"
+    }}
+  ]
+}}
+
+CTA должен заинтересовать тем, что произойдёт в самом шортсе, а не звать зрителя куда-либо. Хорошо: конкретная завязка, странный факт или вопрос. Плохо: «БОЛЬШЕ ИСТОРИЙ НА КАНАЛЕ», «СМОТРИ ДО КОНЦА», «ЗАХОДИ НА СТРИМЫ», «ПОДПИШИСЬ».
 """
 
 REDUCE_MIX = """Ты монтируешь ОДИН хайлайт русскоязычного стрима.
@@ -196,7 +243,7 @@ REDUCE_MIX = """Ты монтируешь ОДИН хайлайт русскоя
 История = ОДИН сюжет, один clip start_id–end_id до конца мысли (чаще 1.5–5 мин, максимум ~6). Не склеивай разные темы в один clip, даже если они идут подряд. Не пиши несколько хуков через точку с запятой. Нельзя оборвать на «и короче я ему говорю».
 Вспышка = короткий законченный кусок (часто 8–40 сек), kind=funny|rage|clutch|drama.
 
-Собери СЕРЕДИНУ на {target_min} минут (допустимо {min_min}–{max_min}). Нужно НЕСКОЛЬКО отдельных историй (обычно 5–10), а не 2 длинных куска. Хронометраж набирай ЧИСЛОМ историй: лучше шесть по 3–5 минут, чем две по 9. Короткая законченная история (1.5–3 мин) лучше, чем пропуск.
+Сам выбери итоговую длину хайлайта от {min_min} до {max_min} минут по количеству действительно сильных моментов. Стремись примерно к {preferred_min} минутам, но если материала мало — честные 20–24 минуты лучше слабого добора; если сильного материала много, можно 26–30. Приветствие, прощание, хуки, заставка и переходы займут примерно {reserved_min:.1f} мин. Нужно НЕСКОЛЬКО отдельных историй (обычно 5–10), а не 2 длинных куска.
 
 Верни JSON:
 {{
@@ -205,6 +252,7 @@ REDUCE_MIX = """Ты монтируешь ОДИН хайлайт русскоя
   "cover_lines": ["2–5 слов", "ещё 2–5 слов"],
   "description": "ирония, БЕЗ таймкодов (их проставит монтаж)",
   "tags": ["тег1", "тег2"],
+  "chosen_duration_min": 24,
   "thumbnail_id": 15,
   "clips": [
     {{
@@ -231,7 +279,7 @@ thumbnail_id — id реплики с лицом/эмоцией из выбра�
 
 REDUCE_HYPE = """Ты монтируешь ВАЙРАЛЬНЫЙ хайлайт русскоязычного стрима (режим hype).
 
-Из кандидатов собери СЕРЕДИНУ на {target_min} минут (допустимо {min_min}–{max_min}). Приветствие и прощание добавятся отдельно — НЕ включай их сюда.
+Сам выбери итоговую длину хайлайта от {min_min} до {max_min} минут по плотности сильных моментов и стремись примерно к {preferred_min}. Приветствие, прощание, хуки, заставка и переходы займут примерно {reserved_min:.1f} мин. Если сильных моментов мало, выбирай 20–24 минуты и не заполняй длину проходными эпизодами.
 Приоритет: тильт, ржака, клатч, драма, панчлайн, спор с чатом. Разнообразие. Короткие куски ок, но каждая мысль ЗАКОНЧЕНА (целые start_id–end_id).
 
 Стример vs игра: только речь стримера.
@@ -243,6 +291,7 @@ REDUCE_HYPE = """Ты монтируешь ВАЙРАЛЬНЫЙ хайлайт �
   "cover_lines": ["2–5 СЛОВ", "2–5 СЛОВ"],
   "description": "хук, БЕЗ таймкодов (их проставит монтаж)",
   "tags": ["тег1", "тег2"],
+  "chosen_duration_min": 24,
   "thumbnail_id": 15,
   "clips": [
     {{
@@ -274,7 +323,7 @@ REDUCE_STORIES = """Ты монтируешь РАЗГОВОРНЫЙ сборн�
 
 Одна история = ОДИН сюжет, один clip start_id–end_id до конца мысли/панчлайна (чаще 1.5–5 мин, максимум ~6). Не склеивай разные темы в один clip. Не пиши несколько хуков через точку с запятой. Нельзя нарезать рассказ на шутки. Нельзя оборвать на «и короче я ему говорю».
 
-Собери СЕРЕДИНУ на {target_min} минут (допустимо {min_min}–{max_min}) из НЕСКОЛЬКИХ отдельных историй (обычно 5–10). Хронометраж набирай числом историй, не двумя кусками по 8–10 минут. Короткая законченная история лучше, чем пропуск.
+Сам выбери итоговую длину хайлайта от {min_min} до {max_min} минут по числу интересных законченных историй и стремись примерно к {preferred_min}. Приветствие, прощание, хуки, заставка и переходы займут примерно {reserved_min:.1f} мин. Если хороших историй мало, выбирай 20–24 минуты и не добивай хронометраж проходными разговорами.
 
 Верни JSON:
 {{
@@ -283,6 +332,7 @@ REDUCE_STORIES = """Ты монтируешь РАЗГОВОРНЫЙ сборн�
   "cover_lines": ["ИСТОРИИ СО СТРИМА", "тема в 2–5 слов"],
   "description": "о чём сборник, БЕЗ таймкодов (их проставит монтаж)",
   "tags": ["тег1", "тег2"],
+  "chosen_duration_min": 24,
   "thumbnail_id": 15,
   "clips": [
     {{
@@ -392,34 +442,36 @@ def pick_short_moment(
     *,
     uploader: str = "",
 ) -> ShortPlan:
-    """Second Gemini call: story teaser after the same cold-open hooks."""
+    """One short (rank 1). Prefer pick_short_moments for the full set."""
+    return pick_short_moments(highlight, utterances, uploader=uploader)[0]
+
+
+def pick_short_moments(
+    highlight: HighlightMeta,
+    utterances: list[Utterance],
+    *,
+    uploader: str = "",
+) -> list[ShortPlan]:
+    """Gemini: 1–4 super shorts; rank 1 keeps the cold-open hooks."""
     hooks = [c for c in highlight.clips if c.kind == "hook"]
     stories = _short_story_pool(highlight.clips)
     hooks_sec = sum(h.duration for h in hooks)
-    remain = max(0.0, SHORT_MAX_SEC - hooks_sec - SHORT_CONCAT_PAD)
+    remain_hooks = max(0.0, SHORT_MAX_SEC - hooks_sec - SHORT_CONCAT_PAD)
+    remain_plain = max(SHORT_MIN_STORY_SEC, SHORT_MAX_SEC - SHORT_CONCAT_PAD)
     video_id = highlight.video_id or ""
     stream_url = f"https://www.youtube.com/watch?v={video_id}" if video_id else ""
-    plan = ShortPlan(
-        title="",
-        description="",
-        cover_lines=[],
-        hooks=hooks,
-        story=None,
-        hooks_sec=hooks_sec,
-        remain_sec=remain,
-        video_id=video_id,
-        source_title=highlight.source_title or "",
-        stream_url=stream_url,
-    )
-    story: HighlightClip | None = None
     data: dict[str, Any] = {}
-    if stories and remain >= SHORT_MIN_STORY_SEC:
+    rows: list[dict[str, Any]] = []
+    if stories:
         try:
             data = _gemini_json(
                 SHORT_PROMPT.format(
+                    count_min=SHORT_COUNT_MIN,
+                    count_max=SHORT_COUNT_MAX,
+                    count_pref=SHORT_COUNT_PREF,
                     max_sec=SHORT_MAX_SEC,
                     hooks_sec=hooks_sec,
-                    remain=remain,
+                    remain=remain_hooks,
                     min_story=SHORT_MIN_STORY_SEC,
                     skip_min=SHORT_SKIP_START_SEC / 60.0,
                     source_title=_esc(highlight.source_title or ""),
@@ -432,27 +484,206 @@ def pick_short_moment(
             )
         except Exception:
             data = {}
-        story = _story_from_short_response(data, stories, utterances, remain)
+        raw_list = data.get("shorts")
+        if isinstance(raw_list, list):
+            rows = [r for r in raw_list if isinstance(r, dict)]
+        elif data.get("start_id") is not None:
+            rows = [data]
+    plans: list[ShortPlan] = []
+    used: list[HighlightClip] = []
+    rows.sort(key=lambda r: int(r.get("rank") or 99))
+    for row in rows:
+        if len(plans) >= SHORT_COUNT_MAX:
+            break
+        include_hooks = len(plans) == 0
+        remain = remain_hooks if include_hooks else remain_plain
+        story = _story_from_short_response(row, stories, utterances, remain)
         if story is None:
-            story = _fallback_short_story(stories, utterances, remain)
-    plan.story = story
-    plan.title = _clip_short_title(str(data.get("title") or "").strip()) or _default_short_title(
+            continue
+        if any(_story_overlap(story, prev) for prev in used):
+            continue
+        used.append(story)
+        plans.append(
+            _fill_short_plan(
+                highlight,
+                row,
+                hooks=hooks if include_hooks else [],
+                story=story,
+                include_hooks=include_hooks,
+                rank=len(plans) + 1,
+                hooks_sec=hooks_sec if include_hooks else 0.0,
+                remain_sec=remain,
+                video_id=video_id,
+                stream_url=stream_url,
+            )
+        )
+    if not plans:
+        story = _fallback_short_story(stories, utterances, remain_hooks) if stories else None
+        plans.append(
+            _fill_short_plan(
+                highlight,
+                data if isinstance(data, dict) else {},
+                hooks=hooks,
+                story=story,
+                include_hooks=True,
+                rank=1,
+                hooks_sec=hooks_sec,
+                remain_sec=remain_hooks,
+                video_id=video_id,
+                stream_url=stream_url,
+            )
+        )
+    return plans
+
+
+def pick_short_candidates(
+    highlight: HighlightMeta,
+    utterances: list[Utterance],
+    *,
+    uploader: str = "",
+    count: int = 10,
+    min_start: float = SHORT_SKIP_START_SEC,
+) -> list[ShortPlan]:
+    """Rank text-only short candidates for manual selection in the UI."""
+    count = max(1, min(10, int(count)))
+    pool = [
+        c
+        for c in highlight.clips
+        if c.kind not in BOOKEND_KINDS and c.start >= min_start
+    ]
+    if not pool:
+        pool = [c for c in highlight.clips if c.kind not in BOOKEND_KINDS]
+    if not pool:
+        return []
+    video_id = highlight.video_id or ""
+    stream_url = f"https://www.youtube.com/watch?v={video_id}" if video_id else ""
+    rows: list[dict[str, Any]] = []
+    try:
+        data = _gemini_json(
+            SHORT_CANDIDATES_PROMPT.format(
+                count=count,
+                max_sec=SHORT_MAX_SEC,
+                source_title=_esc(highlight.source_title or ""),
+                uploader=_esc(uploader or ""),
+                hl_title=_esc(highlight.title or ""),
+                stories_block=_esc(_format_short_stories(pool, utterances)),
+            ),
+            temperature=0.45,
+        )
+        raw = data.get("shorts")
+        if isinstance(raw, list):
+            rows = [r for r in raw if isinstance(r, dict)]
+    except Exception:
+        rows = []
+
+    plans: list[ShortPlan] = []
+    used: list[HighlightClip] = []
+    rows.sort(key=lambda r: int(r.get("rank") or 99))
+    for row in rows:
+        if len(plans) >= count:
+            break
+        story = _story_from_short_response(
+            row,
+            pool,
+            utterances,
+            SHORT_MAX_SEC - SHORT_CONCAT_PAD,
+            min_start=min_start,
+        )
+        if story is None or any(_story_overlap(story, prev) for prev in used):
+            continue
+        used.append(story)
+        plans.append(
+            _fill_short_plan(
+                highlight,
+                row,
+                hooks=[],
+                story=story,
+                include_hooks=False,
+                rank=len(plans) + 1,
+                hooks_sec=0.0,
+                remain_sec=SHORT_MAX_SEC - SHORT_CONCAT_PAD,
+                video_id=video_id,
+                stream_url=stream_url,
+            )
+        )
+
+    for parent in sorted(pool, key=lambda c: (c.score, c.duration), reverse=True):
+        if len(plans) >= count:
+            break
+        story = _fit_story_window(
+            parent,
+            utterances,
+            parent.start,
+            min(parent.end, parent.start + SHORT_MAX_SEC - SHORT_CONCAT_PAD),
+            SHORT_MAX_SEC - SHORT_CONCAT_PAD,
+            hook=parent.hook,
+            reason=parent.reason,
+        )
+        if story is None or any(_story_overlap(story, prev) for prev in used):
+            continue
+        used.append(story)
+        plans.append(
+            _fill_short_plan(
+                highlight,
+                {},
+                hooks=[],
+                story=story,
+                include_hooks=False,
+                rank=len(plans) + 1,
+                hooks_sec=0.0,
+                remain_sec=SHORT_MAX_SEC - SHORT_CONCAT_PAD,
+                video_id=video_id,
+                stream_url=stream_url,
+            )
+        )
+    return plans
+
+
+def _story_overlap(a: HighlightClip, b: HighlightClip, *, pad: float = 1.0) -> bool:
+    return min(a.end, b.end) - max(a.start, b.start) > pad
+
+
+def _fill_short_plan(
+    highlight: HighlightMeta,
+    data: dict[str, Any],
+    *,
+    hooks: list[HighlightClip],
+    story: HighlightClip | None,
+    include_hooks: bool,
+    rank: int,
+    hooks_sec: float,
+    remain_sec: float,
+    video_id: str,
+    stream_url: str,
+) -> ShortPlan:
+    title = _clip_short_title(str(data.get("title") or "").strip()) or _default_short_title(
         highlight, story
     )
     cover = [str(x).strip() for x in (data.get("cover_lines") or []) if str(x).strip()]
     while len(cover) < 2:
         cover.append(story.hook[:28] if story and story.hook else "шортс")
-    plan.cover_lines = cover[:2]
-    plan.reason = str(data.get("reason") or (story.reason if story else ""))
-    plan.description = _short_description(
-        str(data.get("description") or "").strip(),
-        highlight=highlight,
+    return ShortPlan(
+        title=title,
+        description=_short_description(
+            str(data.get("description") or "").strip(),
+            highlight=highlight,
+            story=story,
+            highlight_yt_id="",
+        ),
+        cover_lines=cover[:2],
+        hooks=list(hooks),
         story=story,
-        highlight_yt_id="",
+        reason=str(data.get("reason") or (story.reason if story else "")),
+        hooks_sec=hooks_sec,
+        remain_sec=remain_sec,
+        video_id=video_id,
+        source_title=highlight.source_title or "",
+        stream_url=stream_url,
+        cta=_short_cta(str(data.get("cta") or "")),
+        cta_place=_short_cta_place(str(data.get("cta_place") or "")),
+        include_hooks=include_hooks,
+        rank=rank,
     )
-    plan.cta = _short_cta(str(data.get("cta") or ""))
-    plan.cta_place = _short_cta_place(str(data.get("cta_place") or ""))
-    return plan
 
 
 def _short_story_pool(clips: list[HighlightClip]) -> list[HighlightClip]:
@@ -507,6 +738,8 @@ def _story_from_short_response(
     stories: list[HighlightClip],
     utterances: list[Utterance],
     remain: float,
+    *,
+    min_start: float = SHORT_SKIP_START_SEC,
 ) -> HighlightClip | None:
     start_id = data.get("start_id")
     end_id = data.get("end_id")
@@ -516,7 +749,7 @@ def _story_from_short_response(
     if times is None:
         return None
     start, end = times
-    if start < SHORT_SKIP_START_SEC:
+    if start < min_start:
         return None
     parent = _parent_story(stories, start, end)
     if parent is None:
@@ -630,8 +863,33 @@ def _short_cta(raw: str) -> str:
     if len(text) > 72:
         cut = text[:72]
         text = cut.rsplit(" ", 1)[0] if " " in cut else cut
-    blob = text.casefold()
-    if "хайлайт" in blob and ("описан" in blob or "ссылк" in blob):
+    blob = text.casefold().replace("ё", "е")
+    banned = (
+        "на канале",
+        "больше истор",
+        "полный хайлайт",
+        "ссылк",
+        "подпиш",
+        "досмотр",
+        "до конца",
+        "не переключ",
+        "на стрим",
+        "заходи",
+        "заходите",
+        "приходи",
+        "приходите",
+        "загляни",
+        "загляните",
+        "переходи",
+        "переходите",
+        "смотри ",
+        "смотрите ",
+        "подписывай",
+        "подпишись",
+        "нажми",
+        "жми",
+    )
+    if any(phrase in blob for phrase in banned):
         return ""
     return text
 
@@ -900,9 +1158,10 @@ def reduce_highlight(
     candidates: list[Candidate],
     *,
     mode: Mode,
-    target_min: int,
     min_min: int,
     max_min: int,
+    preferred_min: int,
+    reserved_min: float,
     source_title: str,
     uploader: str,
     skip_topics: list[str] | None = None,
@@ -914,9 +1173,10 @@ def reduce_highlight(
     skip_block = skip_prompt_block(skip_topics or [], avoid_topics or [])
     if mode == "hype":
         prompt = REDUCE_HYPE.format(
-            target_min=target_min,
             min_min=min_min,
             max_min=max_min,
+            preferred_min=preferred_min,
+            reserved_min=reserved_min,
             source_title=safe_title,
             uploader=safe_uploader,
             body=_esc(body),
@@ -925,9 +1185,10 @@ def reduce_highlight(
         temperature = 0.85
     elif mode == "stories":
         prompt = REDUCE_STORIES.format(
-            target_min=target_min,
             min_min=min_min,
             max_min=max_min,
+            preferred_min=preferred_min,
+            reserved_min=reserved_min,
             source_title=safe_title,
             uploader=safe_uploader,
             body=_esc(body),
@@ -936,9 +1197,10 @@ def reduce_highlight(
         temperature = 0.45
     else:
         prompt = REDUCE_MIX.format(
-            target_min=target_min,
             min_min=min_min,
             max_min=max_min,
+            preferred_min=preferred_min,
+            reserved_min=reserved_min,
             source_title=safe_title,
             uploader=safe_uploader,
             body=_esc(body),
@@ -946,6 +1208,10 @@ def reduce_highlight(
         )
         temperature = 0.7
     data = _gemini_json(prompt, temperature=temperature)
+    try:
+        chosen_duration = float(data.get("chosen_duration_min") or 0)
+    except (TypeError, ValueError):
+        chosen_duration = 0.0
     clips = []
     for raw in data.get("clips") or []:
         clip = _clip_from_ids(raw, utterances)
@@ -953,6 +1219,9 @@ def reduce_highlight(
             clips.append(clip)
     if not clips:
         raise RuntimeError(f"Gemini не выбрал клипы для режима {mode}.")
+    if chosen_duration <= 0:
+        chosen_duration = reserved_min + sum(clip.duration for clip in clips) / 60.0
+    chosen_duration = max(float(min_min), min(float(max_min), chosen_duration))
     thumb_id = data.get("thumbnail_id")
     thumb_t = clips[0].start + min(3.0, clips[0].duration / 2)
     if isinstance(thumb_id, int) and 0 <= thumb_id < len(utterances):
@@ -975,6 +1244,7 @@ def reduce_highlight(
         thumbnail_start=float(thumb_t),
         clips=clips,
         source_title=source_title,
+        target_duration_min=chosen_duration,
     )
 
 

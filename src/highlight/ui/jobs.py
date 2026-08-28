@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import json
 import re
 import sys
 import threading
@@ -26,9 +27,13 @@ class Job:
     started: float | None = None
     finished: float | None = None
     result: dict[str, Any] = field(default_factory=dict)
+    params: dict[str, Any] = field(default_factory=dict)
+    cancel_requested: bool = False
     log: deque[str] = field(default_factory=lambda: deque(maxlen=4000))
     _cv: threading.Condition = field(default_factory=threading.Condition)
     _run: Callable[[ProgressCb], dict[str, Any] | None] | None = None
+    _cancel: threading.Event = field(default_factory=threading.Event)
+    _persist: Callable[[], None] | None = None
 
     def emit(self, line: str) -> None:
         text = (line or "").strip()
@@ -37,6 +42,8 @@ class Job:
         with self._cv:
             self.log.append(text)
             self._cv.notify_all()
+        if self._persist is not None:
+            self._persist()
 
     def snapshot(self, offset: int = 0) -> tuple[list[str], str, str]:
         with self._cv:
@@ -55,9 +62,18 @@ class Job:
             "started": self.started,
             "finished": self.finished,
             "result": self.result,
+            "params": self.params,
+            "cancel_requested": self.cancel_requested,
+            "can_resume": self.kind == "run"
+            and status in {"error", "cancelled", "interrupted"},
             "log_tail": lines[-40:],
             "log_lines": len(lines),
         }
+
+    def persistent_dict(self) -> dict[str, Any]:
+        data = self.to_dict()
+        data["log"] = list(self.log)[-4000:]
+        return data
 
 
 class _LogIO:
@@ -110,13 +126,21 @@ class _LogIO:
 class JobRunner:
     """Single worker: GPU jobs (ASR / SDXL / ffmpeg) must not overlap."""
 
-    def __init__(self) -> None:
+    def __init__(self, storage_dir: Path | None = None) -> None:
         self._lock = threading.Lock()
         self._jobs: dict[str, Job] = {}
         self._order: deque[str] = deque(maxlen=40)
         self._queue: deque[str] = deque()
         self._cv = threading.Condition(self._lock)
         self._current: str | None = None
+        self._storage = (
+            storage_dir.expanduser().resolve() / ".ui_jobs.json"
+            if storage_dir is not None
+            else None
+        )
+        self._persist_lock = threading.Lock()
+        self._last_persist = 0.0
+        self._load()
         self._thread = threading.Thread(target=self._loop, name="highlight-jobs", daemon=True)
         self._thread.start()
 
@@ -125,14 +149,68 @@ class JobRunner:
         kind: str,
         label: str,
         run: Callable[[ProgressCb], dict[str, Any] | None],
+        params: dict[str, Any] | None = None,
     ) -> Job:
-        job = Job(id=uuid.uuid4().hex[:12], kind=kind, label=label)
+        job = Job(
+            id=uuid.uuid4().hex[:12],
+            kind=kind,
+            label=label,
+            params=dict(params or {}),
+        )
         job._run = run
+        job._persist = self._persist_throttled
         with self._cv:
             self._jobs[job.id] = job
             self._order.append(job.id)
             self._queue.append(job.id)
             self._cv.notify_all()
+        self._persist()
+        return job
+
+    def cancel(self, job_id: str) -> Job | None:
+        with self._cv:
+            job = self._jobs.get(job_id)
+            if job is None:
+                return None
+            if job_id in self._queue:
+                self._queue.remove(job_id)
+                job.status = "cancelled"
+                job.cancel_requested = True
+                job.finished = time.time()
+                job.log.append("остановлено до запуска")
+                with job._cv:
+                    job._cv.notify_all()
+            elif self._current == job_id and job.status == "running":
+                job.cancel_requested = True
+                job._cancel.set()
+                job.log.append("останавливаю на ближайшей безопасной точке…")
+                with job._cv:
+                    job._cv.notify_all()
+            self._cv.notify_all()
+        self._persist()
+        return job
+
+    def force_cancel(self, job_id: str) -> Job | None:
+        """Persist cancellation before the hosting process is terminated."""
+        with self._cv:
+            job = self._jobs.get(job_id)
+            if job is None:
+                return None
+            if job_id in self._queue:
+                self._queue.remove(job_id)
+            if job.status in {"queued", "running"}:
+                job.cancel_requested = True
+                job._cancel.set()
+                job.status = "cancelled"
+                job.error = ""
+                job.finished = time.time()
+                job.log.append(
+                    "принудительно остановлено — UI-сервер перезапускается"
+                )
+                with job._cv:
+                    job._cv.notify_all()
+            self._cv.notify_all()
+        self._persist()
         return job
 
     def get(self, job_id: str) -> Job | None:
@@ -177,12 +255,22 @@ class JobRunner:
             with self._lock:
                 self._current = None
                 self._cv.notify_all()
+            self._persist()
 
     def _execute(self, job: Job) -> None:
         job.status = "running"
         job.started = time.time()
+        self._persist()
         job.emit(f"— {job.label}")
-        log_io = _LogIO(job.emit, fallback=None)
+
+        def progress(line: str) -> None:
+            job.emit(line)
+            if job._cancel.is_set():
+                from highlight.config import OperationCancelled
+
+                raise OperationCancelled("Остановлено пользователем")
+
+        log_io = _LogIO(progress, fallback=None)
         old_out, old_err = sys.stdout, sys.stderr
         patched: list[tuple[Any, Any]] = []
         try:
@@ -195,15 +283,31 @@ class JobRunner:
                 pipe.console.file = log_io
             except Exception:
                 pass
-            result = job._run(job.emit)
+            from highlight.config import cancellation_scope
+
+            with cancellation_scope(job._cancel):
+                if job._cancel.is_set():
+                    from highlight.config import OperationCancelled
+
+                    raise OperationCancelled("Остановлено пользователем")
+                result = job._run(progress)
             if result:
                 job.result = result
+            if job._cancel.is_set():
+                from highlight.config import OperationCancelled
+
+                raise OperationCancelled("Остановлено пользователем")
             job.status = "ok"
             job.emit("готово")
         except Exception as exc:
-            job.status = "error"
-            job.error = str(exc)
-            job.emit(f"ОШИБКА: {exc}")
+            if job._cancel.is_set():
+                job.status = "cancelled"
+                job.error = ""
+                job.emit("остановлено")
+            else:
+                job.status = "error"
+                job.error = str(exc)
+                job.emit(f"ОШИБКА: {exc}")
         finally:
             for console, old_file in patched:
                 try:
@@ -216,6 +320,71 @@ class JobRunner:
             with job._cv:
                 job._cv.notify_all()
             job._run = None
+            self._persist()
+
+    def _load(self) -> None:
+        if self._storage is None or not self._storage.is_file():
+            return
+        try:
+            raw = json.loads(self._storage.read_text(encoding="utf-8"))
+        except Exception:
+            return
+        rows = raw.get("jobs") if isinstance(raw, dict) else None
+        if not isinstance(rows, list):
+            return
+        for row in rows[-40:]:
+            if not isinstance(row, dict) or not row.get("id"):
+                continue
+            status = str(row.get("status") or "error")
+            if status in {"queued", "running"}:
+                status = "interrupted"
+            job = Job(
+                id=str(row["id"]),
+                kind=str(row.get("kind") or ""),
+                label=str(row.get("label") or ""),
+                status=status,
+                error=str(row.get("error") or ""),
+                created=float(row.get("created") or time.time()),
+                started=float(row["started"]) if row.get("started") is not None else None,
+                finished=float(row["finished"]) if row.get("finished") is not None else time.time(),
+                result=dict(row.get("result") or {}),
+                params=dict(row.get("params") or {}),
+                cancel_requested=bool(row.get("cancel_requested")),
+                log=deque(
+                    [str(line) for line in (row.get("log") or row.get("log_tail") or [])],
+                    maxlen=4000,
+                ),
+            )
+            if status == "interrupted":
+                job.log.append("сервер перезапущен — можно продолжить с последней точки")
+            job._persist = self._persist_throttled
+            self._jobs[job.id] = job
+            self._order.append(job.id)
+
+    def _persist_throttled(self) -> None:
+        now = time.monotonic()
+        if now - self._last_persist < 1.0:
+            return
+        self._persist()
+
+    def _persist(self) -> None:
+        if self._storage is None:
+            return
+        with self._lock:
+            jobs = [
+                self._jobs[jid]
+                for jid in self._order
+                if jid in self._jobs
+            ]
+        payload = {"jobs": [job.persistent_dict() for job in jobs]}
+        with self._persist_lock:
+            self._storage.parent.mkdir(parents=True, exist_ok=True)
+            tmp = self._storage.with_suffix(".tmp")
+            tmp.write_text(
+                json.dumps(payload, ensure_ascii=False, indent=2), encoding="utf-8"
+            )
+            tmp.replace(self._storage)
+            self._last_persist = time.monotonic()
 
 
 def wait_job_lines(job: Job, offset: int, timeout: float = 1.0) -> tuple[list[str], str, str]:
@@ -239,7 +408,6 @@ def run_assemble(
     no_short: bool,
     no_cover: bool,
     skip_download: bool,
-    duration: int,
     video_encoder: str = "gpu",
 ) -> Callable[[ProgressCb], dict[str, Any]]:
     def _run(log: ProgressCb) -> dict[str, Any]:
@@ -250,7 +418,6 @@ def run_assemble(
         with video_encoder_scope(video_encoder):
             run_pipeline(
                 url,
-                duration_min=duration,
                 modes=["mix"],
                 skip_download=skip_download,
                 from_cache=from_cache,
@@ -275,6 +442,7 @@ def run_short(
     skip_download: bool,
     no_cover: bool,
     highlight_id: str | None,
+    selected_ranks: list[int] | None = None,
     video_encoder: str = "gpu",
 ) -> Callable[[ProgressCb], dict[str, Any]]:
     def _run(log: ProgressCb) -> dict[str, Any]:
@@ -294,9 +462,32 @@ def run_short(
                 skip_download=skip_download,
                 no_cover=no_cover,
                 highlight_yt_id=highlight_id or None,
+                selected_ranks=selected_ranks,
                 on_progress=log,
             )
         return {"out": str(out)}
+
+    return _run
+
+
+def run_shortlist(
+    *,
+    output_root: Path,
+    stream_id: str = "",
+    url: str = "",
+    fresh: bool = False,
+) -> Callable[[ProgressCb], dict[str, Any]]:
+    def _run(log: ProgressCb) -> dict[str, Any]:
+        from highlight.shorts import generate_stream_short_candidates
+
+        sid, plans = generate_stream_short_candidates(
+            output_root,
+            stream_id=stream_id,
+            url=url,
+            fresh=fresh,
+            on_progress=log,
+        )
+        return {"stream_id": sid, "candidates": len(plans)}
 
     return _run
 
@@ -339,6 +530,13 @@ def run_package(
         )
         hl_dir, is_short_title = highlight_dir_from_title(title_file)
         if hl_dir is not None and not is_short_title:
+            if not dry_run:
+                from highlight.yt_upload import add_to_highlights_playlist
+
+                try:
+                    add_to_highlights_playlist(video_id, on_progress=log)
+                except Exception as exc:
+                    log(f"плейлист «Хайлайты» не обновлён: {exc}")
             synced = sync_short_highlight_link(hl_dir, video_id)
             if synced is not None:
                 log(f"ссылка в шортсе → {synced}")
@@ -371,6 +569,102 @@ def run_upload(
             on_progress=log,
         )
         return {"video_id": vid, "url": f"https://youtu.be/{vid}"}
+
+    return _run
+
+
+def run_upload_bundle(
+    *,
+    stream_id: str,
+    highlight_dir: Path,
+    media: Path,
+    title_file: Path,
+    cover: Path | None,
+    package: bool,
+    base_date: str | None,
+    short_picks: list[dict[str, Any]],
+) -> Callable[[ProgressCb], dict[str, Any]]:
+    def _run(log: ProgressCb) -> dict[str, Any]:
+        from datetime import date
+
+        from highlight.shorts import load_shorts_index, short_dir_for_rank, sync_short_highlight_link
+        from highlight.yt_schedule import plan_publish_slots, record_highlight_slot
+        from highlight.yt_upload import upload_and_package
+
+        picks = {int(p.get("rank") or 0): str(p.get("file") or "short_captions") for p in short_picks}
+        index = load_shorts_index(highlight_dir)
+        n_shorts = len(index)
+        parsed_day = None
+        if (base_date or "").strip():
+            try:
+                parsed_day = date.fromisoformat(base_date.strip()[:10])
+            except ValueError:
+                parsed_day = None
+        slots = plan_publish_slots(
+            n_shorts, stream_id=stream_id, base_date=parsed_day
+        )
+        log(slots["quota_note"])
+        log(f"хайлайт слот: {slots['highlight']['label']}")
+        hl_vid = upload_and_package(
+            media,
+            title_file,
+            privacy="private",
+            cover=cover,
+            is_highlight=True,
+            highlight_dir=highlight_dir,
+            package=package,
+            publish_at=slots["highlight"]["at_utc"],
+            on_progress=log,
+        )
+        record_highlight_slot(
+            stream_id,
+            date.fromisoformat(slots["base_date"]),
+            highlight_id=hl_vid,
+            copy_to=highlight_dir.parent,
+        )
+        synced = sync_short_highlight_link(highlight_dir, hl_vid)
+        if synced is not None:
+            log(f"ссылка в шортсах → {hl_vid}")
+        short_ids: list[str] = []
+        slot_by_rank = {int(s["rank"]): s for s in slots["shorts"]}
+        for row in index:
+            rank = int(row["rank"])
+            folder = short_dir_for_rank(highlight_dir, rank)
+            choice = picks.get(rank) or (
+                "short_captions"
+                if (folder / "short_captions.mp4").is_file()
+                else "short"
+            )
+            fname = "short_captions.mp4" if choice == "short_captions" else "short.mp4"
+            clip = folder / fname
+            title = folder / "title.txt"
+            if not clip.is_file() or not title.is_file():
+                log(f"шортс {rank}: нет {fname} или title.txt — пропускаю")
+                continue
+            slot = slot_by_rank.get(rank)
+            if slot is None:
+                log(f"шортс {rank}: нет слота — пропускаю")
+                continue
+            cover_s = folder / "cover.jpg"
+            log(f"шортс {rank} «{row.get('title') or clip.name}» → {slot['label']}")
+            sid = upload_and_package(
+                clip,
+                title,
+                privacy="private",
+                cover=cover_s if cover_s.is_file() else None,
+                is_highlight=False,
+                highlight_dir=None,
+                package=package,
+                publish_at=slot["at_utc"],
+                on_progress=log,
+            )
+            short_ids.append(sid)
+        return {
+            "video_id": hl_vid,
+            "url": f"https://youtu.be/{hl_vid}",
+            "shorts": short_ids,
+            "base_date": slots["base_date"],
+        }
 
     return _run
 

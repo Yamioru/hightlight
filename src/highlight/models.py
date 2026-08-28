@@ -94,6 +94,7 @@ class HighlightMeta:
     clips: list[HighlightClip]
     video_id: str = ""
     source_title: str = ""
+    target_duration_min: float = 0.0
 
     def to_dict(self) -> dict[str, Any]:
         return asdict(self)
@@ -101,7 +102,7 @@ class HighlightMeta:
 
 @dataclass
 class ShortPlan:
-    """Vertical Short: same cold-open hooks + one story teaser."""
+    """Vertical Short: optional cold-open hooks + one story teaser."""
 
     title: str
     description: str
@@ -116,6 +117,9 @@ class ShortPlan:
     stream_url: str = ""
     cta: str = ""
     cta_place: str = "seam"
+    include_hooks: bool = True
+    rank: int = 1
+    game_crop_norm: list[float] = field(default_factory=list)
 
     def to_dict(self) -> dict[str, Any]:
         return asdict(self)
@@ -127,11 +131,16 @@ class ShortPlan:
             return HighlightClip(**fields)
 
         story_raw = raw.get("story")
+        hooks = [_clip(row) for row in (raw.get("hooks") or []) if isinstance(row, dict)]
+        if "include_hooks" in raw:
+            include_hooks = bool(raw.get("include_hooks"))
+        else:
+            include_hooks = bool(hooks)
         return cls(
             title=str(raw.get("title") or ""),
             description=str(raw.get("description") or ""),
             cover_lines=[str(x) for x in (raw.get("cover_lines") or []) if str(x).strip()],
-            hooks=[_clip(row) for row in (raw.get("hooks") or []) if isinstance(row, dict)],
+            hooks=hooks,
             story=_clip(story_raw) if isinstance(story_raw, dict) else None,
             reason=str(raw.get("reason") or ""),
             hooks_sec=float(raw.get("hooks_sec") or 0.0),
@@ -141,4 +150,9 @@ class ShortPlan:
             stream_url=str(raw.get("stream_url") or ""),
             cta=str(raw.get("cta") or ""),
             cta_place=str(raw.get("cta_place") or "seam"),
+            include_hooks=include_hooks,
+            rank=max(1, int(raw.get("rank") or 1)),
+            game_crop_norm=[
+                float(x) for x in (raw.get("game_crop_norm") or [])[:4]
+            ],
         )

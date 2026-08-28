@@ -16,6 +16,32 @@ ROOT = Path(__file__).resolve().parents[2]
 load_dotenv(ROOT / ".env")
 load_dotenv()
 
+_cancel_state = threading.local()
+
+
+class OperationCancelled(RuntimeError):
+    """Raised at a safe boundary when the current UI job was stopped."""
+
+
+@contextmanager
+def cancellation_scope(event: threading.Event):
+    previous = getattr(_cancel_state, "event", None)
+    _cancel_state.event = event
+    try:
+        yield
+    finally:
+        _cancel_state.event = previous
+
+
+def cancellation_requested() -> bool:
+    event = getattr(_cancel_state, "event", None)
+    return bool(event is not None and event.is_set())
+
+
+def check_cancelled() -> None:
+    if cancellation_requested():
+        raise OperationCancelled("Остановлено пользователем")
+
 WINDOW_SEC = 20 * 60
 WINDOW_OVERLAP = 60
 PAUSE_SPLIT = 1.2
@@ -26,9 +52,9 @@ DOWNLOAD_PAD = 3.0
 HOOK_ONSET_LOOKBACK = 0.9
 HOOK_SYLLABLE_BLEED = 0.12
 CUT_SEEK_STAMP = "abs_ss_transcode_v1"
-DEFAULT_DURATION_MIN = 28
-MIN_DURATION_MIN = 24
-MAX_DURATION_MIN = 31
+MIN_DURATION_MIN = 20
+PREFERRED_DURATION_MIN = 25
+MAX_DURATION_MIN = 30
 STORY_CLIP_MAX_SEC = 330.0
 STORY_EXTEND_SEC = 75.0
 STORY_FILL_MIN_SEC = 18.0
@@ -54,6 +80,9 @@ HOOK_MIN_TOTAL = 12.0
 HOOK_MAX_TOTAL = 18.0
 SHORT_MAX_SEC = 59.0
 SHORT_MIN_STORY_SEC = 8.0
+SHORT_COUNT_MIN = 1
+SHORT_COUNT_MAX = 4
+SHORT_COUNT_PREF = 3
 SHORT_CONCAT_PAD = 0.15
 SHORT_W = 1080
 SHORT_H = 1920
@@ -62,7 +91,7 @@ SHORT_TOP_MIN_RATIO = 0.30
 SHORT_TOP_MAX_RATIO = 0.45
 SHORT_HASHTAGS = "#Shorts #dota2 #highlights #twitch"
 SHORT_SKIP_START_SEC = 10 * 60
-SHORT_CTA_DEFAULT = "СМОТРИ ЧТО БУДЕТ"
+SHORT_CTA_DEFAULT = "ТУТ ВСЁ ПОШЛО НЕ ПО ПЛАНУ"
 SHORT_CTA_BAR_ALPHA = 168
 WEBCAM_MIN_W_RATIO = 0.22
 WEBCAM_MIN_H_RATIO = 0.32
@@ -461,15 +490,37 @@ def run_cmd(
     name = Path(argv[0]).name.lower() if argv else ""
     if "ffmpeg" in name and "ffprobe" not in name and "-hide_banner" not in argv:
         argv = [argv[0], "-hide_banner", *argv[1:]]
-    return subprocess.run(
+    check_cancelled()
+    proc = subprocess.Popen(
         argv,
-        check=check,
-        capture_output=capture,
+        stdout=subprocess.PIPE if capture else None,
+        stderr=subprocess.PIPE if capture else None,
         text=True,
         cwd=cwd,
         encoding="utf-8",
         errors="replace",
     )
+    stdout = ""
+    stderr = ""
+    while True:
+        try:
+            stdout, stderr = proc.communicate(timeout=0.25)
+            break
+        except subprocess.TimeoutExpired:
+            if cancellation_requested():
+                proc.terminate()
+                try:
+                    proc.wait(timeout=3.0)
+                except subprocess.TimeoutExpired:
+                    proc.kill()
+                    proc.wait()
+                raise OperationCancelled("Остановлено пользователем")
+    completed = subprocess.CompletedProcess(argv, proc.returncode, stdout, stderr)
+    if check and proc.returncode:
+        raise subprocess.CalledProcessError(
+            proc.returncode, argv, output=stdout, stderr=stderr
+        )
+    return completed
 
 
 def canvas_size(height: int) -> tuple[int, int]:

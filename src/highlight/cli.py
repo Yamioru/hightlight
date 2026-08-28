@@ -10,7 +10,6 @@ from rich.console import Console
 from highlight.config import (
     ASR_DEVICE_DEFAULT,
     DEFAULT_ASR,
-    DEFAULT_DURATION_MIN,
     DEFAULT_MODE,
     WHISPER_MODEL_DEFAULT,
     which_ffmpeg,
@@ -47,7 +46,6 @@ def _looks_like_url(token: str) -> bool:
 @app.command("run")
 def run_cmd(
     url: Annotated[str, typer.Argument(help="Ссылка на YouTube")],
-    duration: Annotated[int, typer.Option("--duration", "-d", help="Целевая длина, минуты (24–31)")] = DEFAULT_DURATION_MIN,
     mode: Annotated[str, typer.Option("--mode", "-m", help="mix | hype | stories | both")] = DEFAULT_MODE,
     asr: Annotated[str, typer.Option("--asr", help="local | groq | youtube")] = DEFAULT_ASR,
     whisper_model: Annotated[str, typer.Option("--whisper-model", help="Модель faster-whisper")] = WHISPER_MODEL_DEFAULT,
@@ -72,7 +70,7 @@ def run_cmd(
     intro_sound: Annotated[Path | None, typer.Option("--intro-sound", help="Стинг заставки")] = None,
     no_short: Annotated[
         bool,
-        typer.Option("--no-short", help="Не собирать вертикальный Short"),
+        typer.Option("--no-short", help="Не собирать вертикальные Shorts"),
     ] = False,
     video_encoder: Annotated[
         Optional[str],
@@ -109,7 +107,6 @@ def run_cmd(
         with video_encoder_scope(video_encoder):
             run_pipeline(
                 url,
-                duration_min=duration,
                 modes=modes,
                 skip_download=skip_download,
                 from_cache=from_cache,
@@ -237,6 +234,15 @@ def translate_cmd(
 
     hl_dir, is_short_title = highlight_dir_from_title(src)
     if hl_dir is not None and not is_short_title:
+        if not dry_run:
+            from highlight.yt_upload import add_to_highlights_playlist
+
+            try:
+                add_to_highlights_playlist(
+                    vid, on_progress=lambda msg: console.print(f"  {msg}")
+                )
+            except Exception as exc:
+                console.print(f"[yellow]плейлист «Хайлайты» не обновлён: {exc}[/]")
         synced = sync_short_highlight_link(hl_dir, vid)
         if synced is not None:
             console.print(f"ссылка в шортсе → {synced}")
@@ -305,7 +311,7 @@ def short_cmd(
     ] = 1080,
     fresh: Annotated[
         bool,
-        typer.Option("--fresh", help="Заново спросить Gemini и перенарезать story"),
+        typer.Option("--fresh", help="Заново спросить Gemini (1–4 шортса) и перенарезать"),
     ] = False,
     no_cover: Annotated[
         bool,
@@ -334,7 +340,7 @@ def short_cmd(
         ),
     ] = None,
 ) -> None:
-    """Собрать или пересобрать вертикальный Short (short.mp4 и short_captions.mp4)."""
+    """Собрать или пересобрать 1–4 вертикальных Short (у каждого short.mp4 и short_captions.mp4)."""
     from highlight.shorts import build_short, resolve_highlight_dir
 
     highlight_dir = resolve_highlight_dir(target, output)

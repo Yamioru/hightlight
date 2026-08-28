@@ -13,16 +13,15 @@ from highlight.config import (
     GREETING_MAX_SEC,
     BOOKEND_KINDS,
     DEFAULT_ASR,
-    DEFAULT_DURATION_MIN,
     DOWNLOAD_PAD,
     FULL_SOURCE_MAX_HEIGHT,
     MAX_DURATION_MIN,
     MIN_DURATION_MIN,
+    PREFERRED_DURATION_MIN,
     WHISPER_MODEL_DEFAULT,
     find_intro_sound,
     mode_output_name,
     normalize_quality,
-    load_highlight_youtube_id,
     write_json,
 )
 from highlight.chapters import (
@@ -39,6 +38,7 @@ from highlight.snap import (
     cap_hype_share,
     drop_empty_hooks,
     edge_text,
+    enforce_non_hook_disjoint,
     fill_from_candidates,
     resolve_story_windows,
     snap_bookend,
@@ -81,7 +81,6 @@ console = Console()
 def run_pipeline(
     url: str,
     *,
-    duration_min: int = DEFAULT_DURATION_MIN,
     modes: list[Mode],
     skip_download: bool = False,
     from_cache: bool = False,
@@ -105,9 +104,6 @@ def run_pipeline(
     if keep_plan:
         from_cache = True
     quality = normalize_quality(quality)
-    duration_min = min(MAX_DURATION_MIN, max(MIN_DURATION_MIN, duration_min))
-    target_sec = duration_min * 60
-    max_sec = MAX_DURATION_MIN * 60
 
     console.rule("[bold]метаданные")
     console.print("[dim]спрашиваю YouTube, это может занять 10–60 секунд…[/]")
@@ -278,7 +274,8 @@ def run_pipeline(
         dest.mkdir(parents=True, exist_ok=True)
         splash_dir = dest / "splash"
         cover_path = dest / "cover.jpg"
-        skip_cover = bool(no_cover or (keep_plan and cover_path.exists()))
+        # Preview is for approving cuts, so do not spend SDXL/rembg time on artwork.
+        skip_cover = bool(quality <= 240 or no_cover or (keep_plan and cover_path.exists()))
         if splash_dir.exists() and not skip_cover:
             import shutil
 
@@ -306,18 +303,23 @@ def run_pipeline(
             reserved = sum(g.duration for g in greetings) + (
                 farewell.duration if farewell else 0.0
             ) + sum(h.duration for h in hooks)
+            edit_overhead = (
+                intro_duration(intro_sound)
+                + bridge_duration(hooks)
+                + credits_duration(nicks)
+            )
             if cached_plan is not None:
                 highlight = cached_plan
                 raw_middle = [c for c in highlight.clips if c.kind not in BOOKEND_KINDS]
             else:
-                middle_min = max(MIN_DURATION_MIN - 1, int((target_sec - reserved) / 60))
                 highlight = reduce_highlight(
                     utterances,
                     candidates,
                     mode=mode,
-                    target_min=middle_min,
-                    min_min=max(MIN_DURATION_MIN - 3, middle_min - 4),
-                    max_min=min(MAX_DURATION_MIN - 1, middle_min + 4),
+                    min_min=MIN_DURATION_MIN,
+                    max_min=MAX_DURATION_MIN,
+                    preferred_min=PREFERRED_DURATION_MIN,
+                    reserved_min=(reserved + edit_overhead) / 60.0,
                     source_title=meta.title,
                     uploader=meta.uploader,
                     skip_topics=skip_list,
@@ -325,6 +327,27 @@ def run_pipeline(
                 )
                 highlight.video_id = meta.id
                 raw_middle = highlight.clips
+
+            chosen_min = float(highlight.target_duration_min or 0)
+            duration_source = "Gemini"
+            if chosen_min <= 0:
+                chosen_min = (
+                    edit_overhead + reserved + sum(c.duration for c in raw_middle)
+                ) / 60.0
+                duration_source = "Кэш старого плана"
+            chosen_min = max(
+                float(MIN_DURATION_MIN), min(float(MAX_DURATION_MIN), chosen_min)
+            )
+            highlight.target_duration_min = chosen_min
+            target_sec = max(60.0, chosen_min * 60.0 - edit_overhead)
+            max_sec = max(120.0, MAX_DURATION_MIN * 60.0 - edit_overhead)
+            min_sec = max(60.0, MIN_DURATION_MIN * 60.0 - edit_overhead)
+            console.print(
+                f"{duration_source}: хронометраж ~{chosen_min:.1f} мин "
+                f"(цель {PREFERRED_DURATION_MIN}, допустимо "
+                f"{MIN_DURATION_MIN}–{MAX_DURATION_MIN}; "
+                f"служебные части ~{edit_overhead / 60:.1f} мин)"
+            )
 
             n_raw = len(raw_middle)
             raw_middle = resolve_story_windows(raw_middle, candidates)
@@ -334,7 +357,7 @@ def run_pipeline(
                 )
             mid_target = max(60.0, target_sec - reserved)
             mid_max = max(120.0, max_sec - reserved)
-            mid_min = max(60.0, MIN_DURATION_MIN * 60 - reserved)
+            mid_min = max(60.0, min_sec - reserved)
             middle = snap_clips(
                 raw_middle,
                 utterances,
@@ -369,7 +392,7 @@ def run_pipeline(
                 farewell,
                 target_sec=target_sec,
                 max_sec=max_sec,
-                min_sec=MIN_DURATION_MIN * 60,
+                min_sec=min_sec,
                 hooks=hooks,
             )
             highlight.clips = refine_clips_with_vad(
@@ -394,9 +417,18 @@ def run_pipeline(
                 console.print(f"[dim]хуков без речи отброшено: {dropped_dead}[/]")
             if not highlight.clips:
                 raise RuntimeError(f"После snap не осталось клипов в режиме {mode}.")
-            write_json(dest / "edges.json", edge_records(highlight.clips))
-            _print_edge_logs(highlight.clips)
 
+        before_dedupe = len(highlight.clips)
+        highlight.clips = enforce_non_hook_disjoint(highlight.clips, utterances)
+        dropped_overlap = before_dedupe - len(highlight.clips)
+        if dropped_overlap:
+            console.print(
+                f"[dim]повторяющихся не-hook моментов отброшено: {dropped_overlap}[/]"
+            )
+        if not highlight.clips:
+            raise RuntimeError(f"После удаления повторов не осталось клипов в режиме {mode}.")
+        write_json(dest / "edges.json", edge_records(highlight.clips))
+        _print_edge_logs(highlight.clips)
         highlight.video_id = highlight.video_id or meta.id
         if find_intro_sound(intro_sound) is None:
             from highlight.config import INTRO_SOUND
@@ -724,6 +756,7 @@ def _meta_from_dict(raw: dict, mode: Mode, video: VideoMeta) -> HighlightMeta:
         clips=clips,
         video_id=video.id,
         source_title=video.title,
+        target_duration_min=float(raw.get("target_duration_min") or 0),
     )
 
 
@@ -742,24 +775,15 @@ def _maybe_build_short(
     clip_paths: list[Path] | None = None,
     uploader: str = "",
 ) -> None:
-    if no_short:
+    if no_short or quality > 240:
         return
-    from highlight.shorts import build_short
+    from highlight.shorts import generate_short_candidates
 
-    console.rule("[bold]шортс")
-    build_short(
+    console.rule("[bold]кандидаты для шортсов")
+    generate_short_candidates(
         dest,
-        work=work,
-        url=url,
-        quality=quality,
-        fresh=not keep_plan,
-        keep_plan=keep_plan,
-        skip_download=skip_download,
-        no_cover=no_cover,
         highlight=highlight,
         utterances=utterances,
-        clip_paths=clip_paths,
         uploader=uploader,
-        highlight_yt_id=load_highlight_youtube_id(dest) or None,
         on_progress=lambda msg: console.print(f"  {msg}"),
     )

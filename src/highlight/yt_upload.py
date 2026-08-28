@@ -18,6 +18,7 @@ ProgressCb = Callable[[str], None] | None
 
 _GAMING_CATEGORY = "20"
 _PRIVACY = frozenset({"unlisted", "private", "public"})
+_HIGHLIGHT_PLAYLIST_NAMES = frozenset({"хайлайты", "highlights"})
 
 
 def channel_me(*, force_login: bool = False) -> dict[str, Any]:
@@ -89,6 +90,84 @@ def list_my_uploads(*, max_results: int = 25, force_login: bool = False) -> list
     return out
 
 
+def add_to_highlights_playlist(
+    video_id: str,
+    *,
+    force_login: bool = False,
+    on_progress: ProgressCb = None,
+) -> dict[str, str]:
+    """Add a video once to the channel's Highlights playlist."""
+    yt = youtube_service(force_login=force_login)
+    playlists: list[dict[str, Any]] = []
+    page_token: str | None = None
+    try:
+        while True:
+            response = (
+                yt.playlists()
+                .list(
+                    part="snippet",
+                    mine=True,
+                    maxResults=50,
+                    pageToken=page_token,
+                )
+                .execute()
+            )
+            playlists.extend(response.get("items") or [])
+            page_token = str(response.get("nextPageToken") or "") or None
+            if not page_token:
+                break
+    except HttpError as exc:
+        raise RuntimeError(f"YouTube playlists.list: {exc}") from exc
+
+    def _title(item: dict[str, Any]) -> str:
+        return str((item.get("snippet") or {}).get("title") or "").strip()
+
+    exact = [
+        item for item in playlists if _title(item).casefold() in _HIGHLIGHT_PLAYLIST_NAMES
+    ]
+    fuzzy = [item for item in playlists if "хайлайт" in _title(item).casefold()]
+    chosen = (exact or fuzzy or (playlists if len(playlists) == 1 else []))
+    if not chosen:
+        names = ", ".join(_title(item) for item in playlists[:8]) or "нет плейлистов"
+        raise RuntimeError(
+            f"Не нашёл единственный плейлист «Хайлайты» (доступны: {names})."
+        )
+    playlist = chosen[0]
+    playlist_id = str(playlist.get("id") or "")
+    playlist_title = _title(playlist)
+    if not playlist_id:
+        raise RuntimeError("YouTube не вернул id плейлиста «Хайлайты».")
+    try:
+        existing = (
+            yt.playlistItems()
+            .list(
+                part="id",
+                playlistId=playlist_id,
+                videoId=video_id,
+                maxResults=1,
+            )
+            .execute()
+        )
+        if existing.get("items"):
+            if on_progress:
+                on_progress(f"плейлист «{playlist_title}»: ролик уже добавлен")
+            return {"id": playlist_id, "title": playlist_title}
+        yt.playlistItems().insert(
+            part="snippet",
+            body={
+                "snippet": {
+                    "playlistId": playlist_id,
+                    "resourceId": {"kind": "youtube#video", "videoId": video_id},
+                }
+            },
+        ).execute()
+    except HttpError as exc:
+        raise RuntimeError(f"YouTube playlistItems: {exc}") from exc
+    if on_progress:
+        on_progress(f"добавил хайлайт в плейлист «{playlist_title}»")
+    return {"id": playlist_id, "title": playlist_title}
+
+
 def upload_mp4(
     media: Path,
     *,
@@ -98,6 +177,7 @@ def upload_mp4(
     tags: list[str] | None = None,
     category_id: str = _GAMING_CATEGORY,
     force_login: bool = False,
+    publish_at: str | None = None,
     on_progress: ProgressCb = None,
 ) -> str:
     """Resumable videos.insert. Does not run unless the caller asked."""
@@ -106,10 +186,21 @@ def upload_mp4(
     priv = (privacy or "unlisted").strip().lower()
     if priv not in _PRIVACY:
         raise RuntimeError("privacy: unlisted, private или public")
+    when = (publish_at or "").strip()
+    if when:
+        priv = "private"
     if on_progress:
         on_progress("OAuth YouTube…")
     yt = youtube_service(force_login=force_login)
     fitted = fit_youtube_tags(tags if tags is not None else load_youtube_tags())
+    status: dict[str, Any] = {
+        "privacyStatus": priv,
+        "selfDeclaredMadeForKids": False,
+    }
+    if when:
+        status["publishAt"] = when
+        if on_progress:
+            on_progress(f"слот YouTube: {when} (private → public)")
     body = {
         "snippet": {
             "title": (title or media.stem)[:100],
@@ -118,10 +209,7 @@ def upload_mp4(
             "categoryId": category_id,
             "defaultLanguage": "ru",
         },
-        "status": {
-            "privacyStatus": priv,
-            "selfDeclaredMadeForKids": False,
-        },
+        "status": status,
     }
     media_body = MediaFileUpload(
         str(media),
@@ -219,6 +307,7 @@ def upload_and_package(
     is_highlight: bool = True,
     highlight_dir: Path | None = None,
     package: bool = True,
+    publish_at: str | None = None,
     on_progress: ProgressCb = None,
 ) -> str:
     """Upload mp4, then optionally the existing localize/thumbnail pipeline."""
@@ -234,6 +323,7 @@ def upload_and_package(
         description=description,
         privacy=privacy,
         tags=tag_list,
+        publish_at=publish_at,
         on_progress=on_progress,
     )
     if is_highlight and highlight_dir is not None:
@@ -242,6 +332,12 @@ def upload_and_package(
         synced = sync_short_highlight_link(highlight_dir, vid)
         if synced is not None and on_progress:
             on_progress(f"ссылка в шортсе → {synced.name}")
+    if is_highlight:
+        try:
+            add_to_highlights_playlist(vid, on_progress=on_progress)
+        except Exception as exc:
+            if on_progress:
+                on_progress(f"плейлист «Хайлайты» не обновлён: {exc}")
     if not package:
         return vid
     wait_until_processed(vid, on_progress=on_progress)

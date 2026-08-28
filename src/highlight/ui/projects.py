@@ -5,6 +5,7 @@ from pathlib import Path
 from typing import Any
 
 from highlight.config import HIGHLIGHT_YT_ID_FILE, load_highlight_youtube_id
+from highlight.shorts import load_short_candidates, load_shorts_index
 
 
 def output_root(path: Path) -> Path:
@@ -66,6 +67,27 @@ def project_payload(root: Path, stream_id: str) -> dict[str, Any]:
     if covers_dir.is_dir():
         covers = sorted(p.name for p in covers_dir.glob("*.jpg") if p.is_file())
     yt_id = load_highlight_youtube_id(hl) if hl.is_dir() else ""
+    shorts = _shorts_payload(hl)
+    short_candidates = []
+    for plan_row in load_short_candidates(hl):
+        story = plan_row.story
+        if story is None:
+            continue
+        short_candidates.append(
+            {
+                "rank": plan_row.rank,
+                "title": plan_row.title,
+                "cta": plan_row.cta,
+                "reason": plan_row.reason,
+                "start": story.start,
+                "end": story.end,
+                "duration": story.duration,
+                "game_crop_norm": list(plan_row.game_crop_norm or []),
+                "stream_url": (
+                    f"https://youtu.be/{stream_id}?t={max(0, int(story.start))}"
+                ),
+            }
+        )
     mtime = 0.0
     if work.is_dir():
         try:
@@ -80,6 +102,7 @@ def project_payload(root: Path, stream_id: str) -> dict[str, Any]:
         "mtime": mtime,
         "url": f"https://www.youtube.com/watch?v={stream_id}",
         "has_highlight": (hl / "highlight.mp4").is_file(),
+        "can_resume": bool(meta) and not (hl / "highlight.mp4").is_file(),
         "has_highlight_json": (hl / "highlight.json").is_file(),
         "has_cover": (hl / "cover.jpg").is_file(),
         "has_title": (hl / "title.txt").is_file(),
@@ -87,6 +110,9 @@ def project_payload(root: Path, stream_id: str) -> dict[str, Any]:
         "has_short_captions": (short / "short_captions.mp4").is_file(),
         "has_short_title": (short / "title.txt").is_file(),
         "has_short_cover": (short / "cover.jpg").is_file(),
+        "shorts": shorts,
+        "shorts_count": len(shorts),
+        "short_candidates": short_candidates,
         "has_webcam_box": (hl / "webcam_box.json").is_file(),
         "youtube_id": yt_id,
         "youtube_id_file": HIGHLIGHT_YT_ID_FILE,
@@ -97,6 +123,31 @@ def project_payload(root: Path, stream_id: str) -> dict[str, Any]:
             "short": str(short),
         },
     }
+
+
+def _shorts_payload(hl: Path) -> list[dict[str, Any]]:
+    rows = load_shorts_index(hl)
+    out: list[dict[str, Any]] = []
+    for row in rows:
+        folder = hl / str(row["dir"])
+        has_plain = (folder / "short.mp4").is_file()
+        has_cap = (folder / "short_captions.mp4").is_file()
+        default = "short_captions" if has_cap else ("short" if has_plain else "")
+        title = str(row.get("title") or "").strip() or _first_line(folder / "title.txt")
+        out.append(
+            {
+                "rank": int(row["rank"]),
+                "dir": str(row["dir"]),
+                "title": title,
+                "include_hooks": bool(row.get("include_hooks", int(row["rank"]) == 1)),
+                "has_short": has_plain,
+                "has_short_captions": has_cap,
+                "has_title": (folder / "title.txt").is_file(),
+                "has_cover": (folder / "cover.jpg").is_file(),
+                "default_file": default,
+            }
+        )
+    return out
 
 
 def list_projects(root: Path) -> list[dict[str, Any]]:

@@ -15,6 +15,7 @@ from yt_dlp.utils import download_range_func
 
 from highlight.config import (
     FULL_SOURCE_MAX_HEIGHT,
+    check_cancelled,
     ffmpeg_vencode,
     format_ts,
     run_cmd,
@@ -87,25 +88,35 @@ def _cookie_opts() -> dict:
 
 
 def _youtube_extractor_args() -> dict[str, list[str]]:
-    """Clients that still work without a GVS PO Token.
+    """Innertube clients for media URLs.
 
-    `web`/`mweb` need a PO Token or formats are skipped (HTTP 403). HLS from
-    `web_safari` and `android_vr` do not. Optional: YT_PLAYER_CLIENTS, YT_PO_TOKEN.
+    `web_safari` HLS and `android_vr` adaptive links currently 403. `web_embedded`
+    still returns https m4a / 1080p without a GVS PO Token; `android` is a
+    fallback (often only itag 18). Optional: YT_PLAYER_CLIENTS, YT_PO_TOKEN.
     """
     token = (os.getenv("YT_PO_TOKEN") or "").strip()
     custom = (os.getenv("YT_PLAYER_CLIENTS") or "").strip()
     if custom:
         clients = [c.strip() for c in custom.replace(";", ",").split(",") if c.strip()]
     elif token:
-        clients = ["mweb", "web_safari", "android_vr", "tv"]
+        clients = ["mweb", "web_embedded", "android"]
     elif _cookie_opts():
-        clients = ["tv", "web_safari", "android_vr", "web_embedded"]
+        clients = ["web_embedded", "android", "tv_downgraded"]
     else:
-        clients = ["web_safari", "android_vr", "web_embedded", "tv"]
+        clients = ["web_embedded", "android"]
     args: dict[str, list[str]] = {"player_client": clients}
     if token:
         args["po_token"] = [token]
     return args
+
+
+def _ydl_opts(*, quiet: bool = True, player_clients: list[str] | None = None) -> dict:
+    opts = _ydl_base(quiet=quiet)
+    if player_clients:
+        youtube = dict((opts.get("extractor_args") or {}).get("youtube") or {})
+        youtube["player_client"] = list(player_clients)
+        opts["extractor_args"] = {"youtube": youtube}
+    return opts
 
 
 def _ydl_base(*, quiet: bool = True) -> dict:
@@ -120,6 +131,7 @@ def _ydl_base(*, quiet: bool = True) -> dict:
         "file_access_retries": 4,
         "concurrent_fragment_downloads": 4,
         "downloader": "native",
+        "progress_hooks": [lambda _: check_cancelled()],
         "extractor_args": {"youtube": _youtube_extractor_args()},
         **_cookie_opts(),
     }
@@ -305,28 +317,62 @@ def dedup_cues(cues: list[Cue]) -> list[Cue]:
     return [c for c in cleaned if c.end > c.start and c.text.strip()]
 
 
+_AUDIO_FORMAT = "bestaudio[protocol^=http][protocol!*=m3u8]/bestaudio/best"
+_AUDIO_EXTS = {".m4a", ".webm", ".mp3", ".opus", ".ogg", ".wav", ".mp4"}
+
+
+def _is_forbidden(exc: BaseException) -> bool:
+    blob = str(exc).lower()
+    return "403" in blob or "forbidden" in blob
+
+
+def _downloaded_audio_file(dest: Path, info: dict | None) -> Path:
+    ext = None
+    if info:
+        req = info.get("requested_downloads") or [{}]
+        if req and isinstance(req[0], dict):
+            ext = req[0].get("ext")
+        ext = ext or info.get("ext")
+    raw = dest.parent / f"{dest.stem}.{ext or 'm4a'}"
+    if raw.exists():
+        return raw
+    matches = [
+        p
+        for p in dest.parent.glob(f"{dest.stem}.*")
+        if p.suffix.lower() in _AUDIO_EXTS
+    ]
+    if not matches:
+        raise RuntimeError("Не удалось скачать аудио для расшифровки.")
+    return matches[0]
+
+
 def download_audio(url: str, dest: Path) -> Path:
     dest.parent.mkdir(parents=True, exist_ok=True)
-    outtmpl = str(dest.with_suffix(""))
-    opts = {
-        **_ydl_base(quiet=False),
-        "format": "bestaudio/best",
-        "outtmpl": outtmpl + ".%(ext)s",
-        "noprogress": False,
-    }
-    with yt_dlp.YoutubeDL(opts) as ydl:
-        info = ydl.extract_info(url, download=True)
-    ext = info.get("requested_downloads", [{}])[0].get("ext") if info else None
-    if not ext:
-        ext = info.get("ext") if info else None
-    raw = dest.parent / f"{dest.stem}.{ext or 'm4a'}"
-    if not raw.exists():
-        matches = list(dest.parent.glob(f"{dest.stem}.*"))
-        audio_exts = {".m4a", ".webm", ".mp3", ".opus", ".ogg", ".wav", ".mp4"}
-        matches = [p for p in matches if p.suffix.lower() in audio_exts]
-        if not matches:
-            raise RuntimeError("Не удалось скачать аудио для расшифровки.")
-        raw = matches[0]
+    last_err: BaseException | None = None
+    raw: Path | None = None
+    for clients in (None, ["android"]):
+        outtmpl = str(dest.with_suffix(""))
+        opts = {
+            **_ydl_opts(quiet=False, player_clients=clients),
+            "format": _AUDIO_FORMAT,
+            "outtmpl": outtmpl + ".%(ext)s",
+            "noprogress": False,
+        }
+        try:
+            with yt_dlp.YoutubeDL(opts) as ydl:
+                info = ydl.extract_info(url, download=True)
+            raw = _downloaded_audio_file(dest, info)
+            break
+        except Exception as exc:
+            last_err = exc
+            if clients is None and _is_forbidden(exc):
+                continue
+            raise
+    if raw is None:
+        raise RuntimeError(
+            "YouTube отдал 403 на аудио. Обновите yt-dlp или задайте "
+            "YT_COOKIES / YT_COOKIES_FROM_BROWSER."
+        ) from last_err
     ffmpeg = which_ffmpeg()
     wav = dest.with_suffix(".wav")
     run_cmd(
@@ -404,16 +450,24 @@ def _as_int(value: object) -> int:
 
 
 def _video_formats(height: int) -> list[str]:
-    """Never fall through to unrestricted `best` on preview — that would pull 1080p."""
+    """Prefer requested preview height, then the nearest small source above it."""
     h = _as_int(height)
+    need = max(1, h - SOURCE_HEIGHT_SLACK)
     capped = (
-        f"bv*[height<={h}][ext=mp4]+ba[ext=m4a]/"
-        f"b[ext=mp4][height<={h}]/"
-        f"bv*[height<={h}]+ba/b[height<={h}]"
+        f"bv*[height>={need}][height<={h}][ext=mp4]+ba[ext=m4a]/"
+        f"b[height>={need}][height<={h}][ext=mp4]/"
+        f"bv*[height>={need}][height<={h}]+ba/b[height>={need}][height<={h}]"
     )
-    classic = f"bestvideo[height<={h}]+bestaudio/best[height<={h}]"
     if h <= FULL_SOURCE_MAX_HEIGHT:
-        return [capped, classic]
+        ceiling = max(h, 360)
+        nearest_above = (
+            f"wv*[height>={need}][height<={ceiling}][ext=mp4]+ba[ext=m4a]/"
+            f"b[height>={need}][height<={ceiling}][ext=mp4]/"
+            f"wv*[height>={need}][height<={ceiling}]+ba/"
+            f"b[height>={need}][height<={ceiling}]"
+        )
+        return [capped, nearest_above]
+    classic = f"bestvideo[height>={need}][height<={h}]+bestaudio/best[height>={need}][height<={h}]"
     return [capped, f"{classic}/best"]
 
 
@@ -857,13 +911,15 @@ def _remux_slice(
     if not parts:
         return False, "нет кусков"
     duration = max(0.5, end - start)
-    pts = _first_pts(parts[0])
-    ss = start if pts >= max(0.0, start - 2.5) else 0.0
     ffmpeg = which_ffmpeg()
     cmd: list[str] = [ffmpeg, "-y", "-hide_banner", "-loglevel", "error"]
     for part in parts:
-        if ss > 0.05:
-            cmd.extend(["-ss", f"{ss:.3f}"])
+        # The compact file starts at the first downloaded segment, but keeps
+        # absolute YouTube PTS. Seeking by the absolute stream timestamp makes
+        # ffmpeg seek past this compact file and exit 0 with an empty output.
+        relative_ss = max(0.0, start - _first_pts(part))
+        if relative_ss > 0.05:
+            cmd.extend(["-ss", f"{relative_ss:.3f}"])
         cmd.extend(["-i", str(part)])
     if len(parts) >= 2:
         cmd.extend(["-map", "0:v:0", "-map", "1:a:0"])
@@ -881,7 +937,15 @@ def _remux_slice(
         return False, f"ffmpeg: {exc}"
     if proc.returncode != 0 or not is_valid_video(dest):
         err = (proc.stderr or proc.stdout or "").strip().splitlines()
-        hint = err[-1] if err else f"код {proc.returncode}"
+        if err:
+            hint = err[-1]
+        elif dest.exists():
+            hint = (
+                f"код {proc.returncode}, пустой/битый файл {dest.stat().st_size} Б "
+                f"({probe_height(dest)}p, {probe_duration(dest):.2f}s)"
+            )
+        else:
+            hint = f"код {proc.returncode}, файл не создан"
         _unlink_invalid(dest)
         return False, f"ffmpeg: {hint[:240]}"
     return True, ""
@@ -1083,14 +1147,24 @@ def ensure_full_source(
 
     dest = source_path_for_height(work, height)
     stem = dest.with_suffix("").name
+    rejected_height = probe_height(dest) if dest.is_file() else 0
+    rejected_duration = probe_duration(dest) if dest.is_file() else 0.0
     last_err: Exception | None = None
     for fmt in _video_formats(height):
+        if dest.is_file() and (
+            not source_meets_height(dest, height)
+            or not is_complete_source(dest, expected_duration=expected_duration)
+        ):
+            try:
+                dest.unlink()
+            except OSError:
+                pass
         opts = {
             **_ydl_base(quiet=False),
             "format": fmt,
             "merge_output_format": "mp4",
             "outtmpl": str(work / f"{stem}.%(ext)s"),
-            "overwrites": False,
+            "overwrites": True,
             "continuedl": True,
             "noprogress": False,
         }
@@ -1116,8 +1190,18 @@ def ensure_full_source(
         except Exception as exc:
             last_err = exc
             continue
+    actual = probe_height(dest) if dest.is_file() else rejected_height
+    actual_duration = probe_duration(dest) if dest.is_file() else rejected_duration
+    details: list[str] = []
+    if actual:
+        details.append(f"в кэше было {actual}p")
+    if expected_duration >= 30 and actual_duration < expected_duration * 0.97:
+        details.append(
+            f"длительность {actual_duration:.0f}s вместо ~{expected_duration:.0f}s"
+        )
+    got = f" ({', '.join(details)})" if details else ""
     msg = (
-        f"Нет исходного видео {height}p в {work}. Положите туда "
+        f"Нет исходного видео {height}p{got} в {work}. Положите туда "
         f"{dest.name} (или любой mp4/mkv/webm нужной высоты), "
         f"скачайте сами, либо поправьте VPN/cookies."
     )
@@ -1182,6 +1266,7 @@ def download_section(
     errors: list[str] = []
     info: dict | None = None
     fmt_id: str | None = None
+    vod_dur = 0.0
     for refresh in (False, True):
         try:
             info = _cached_stream_info(url, refresh=refresh)
@@ -1249,6 +1334,7 @@ def download_section(
             url,
             source_cache.parent,
             height=height,
+            expected_duration=vod_dur,
             video_id=source_cache.parent.name,
         )
         return cut_section_from_file(src, dest, start, end)

@@ -6,6 +6,8 @@ const state = {
   job: null,
   es: null,
   cover: null,
+  shortPicks: new Set(),
+  crop: { rank: null, norm: null, dragging: false, dx: 0, dy: 0 },
   webcam: { dragging: false, x0: 0, y0: 0, x1: 0, y1: 0, norm: null },
   pendingUpload: null,
 };
@@ -36,7 +38,26 @@ function logLine(line) {
 }
 
 function setLogStatus(text) {
-  $("logStatus").textContent = text;
+  const labels = {
+    queued: "в очереди",
+    running: "выполняется",
+    ok: "готово",
+    error: "ошибка",
+    cancelled: "остановлено",
+    interrupted: "прервано",
+  };
+  $("logStatus").textContent = labels[text] || text;
+}
+
+function updateJobActions() {
+  const status = state.job && state.job.status;
+  const active = status === "queued" || status === "running";
+  $("btnJobCancel").hidden = !active;
+  $("btnJobForceCancel").hidden = status !== "running";
+  const jobResume = state.job && state.job.can_resume &&
+    ["error", "cancelled", "interrupted"].includes(status);
+  const projectResume = state.selected && state.selected.can_resume && !active;
+  $("btnJobResume").hidden = !(jobResume || projectResume);
 }
 
 function watchJob(job) {
@@ -48,6 +69,7 @@ function watchJob(job) {
   $("log").textContent = "";
   $("logTitle").textContent = job.label || "Лог";
   setLogStatus(job.status || "queued");
+  updateJobActions();
   const es = new EventSource(`/api/jobs/${job.id}/log`);
   state.es = es;
   es.onmessage = (ev) => {
@@ -58,10 +80,18 @@ function watchJob(job) {
       return;
     }
     if (payload.line) logLine(payload.line);
-    if (payload.status) setLogStatus(payload.status);
+    if (payload.status) {
+      state.job.status = payload.status;
+      state.job.error = payload.error || "";
+      setLogStatus(payload.status);
+      updateJobActions();
+    }
     if (payload.done) {
       es.close();
       state.es = null;
+      state.job.status = payload.status;
+      state.job.result = payload.result || {};
+      updateJobActions();
       if (payload.status === "ok") {
         refreshAll().then(() => {
           const id = parseVideoId($("runUrl").value);
@@ -73,6 +103,93 @@ function watchJob(job) {
   es.onerror = () => {
     setLogStatus("соединение с логом прервалось");
   };
+}
+
+function showStoredJob(job) {
+  state.job = job;
+  $("log").textContent = (job.log_tail || []).join("\n");
+  $("logTitle").textContent = job.label || "Лог";
+  setLogStatus(job.status || "");
+  updateJobActions();
+}
+
+async function restoreJob() {
+  const data = await api("/api/jobs");
+  const jobs = data.jobs || [];
+  const active = data.current || jobs.find((j) => ["queued", "running"].includes(j.status));
+  if (active) {
+    watchJob(active);
+    return;
+  }
+  const resumable = jobs.find((j) => j.can_resume);
+  if (resumable) showStoredJob(resumable);
+  else updateJobActions();
+}
+
+function runBody(forceCache = false) {
+  return {
+    url: $("runUrl").value,
+    quality: Number($("runQuality").value),
+    keep_plan: $("runKeepPlan").checked,
+    from_cache: forceCache || $("runFromCache").checked,
+    no_short: $("runNoShort").checked,
+    video_encoder: videoEncoder(),
+  };
+}
+
+async function cancelCurrentJob() {
+  if (!state.job || !["queued", "running"].includes(state.job.status)) return;
+  const job = await api(`/api/jobs/${state.job.id}/cancel`, { method: "POST" });
+  state.job = job;
+  setLogStatus(job.status);
+  updateJobActions();
+}
+
+async function forceCancelCurrentJob() {
+  if (!state.job || state.job.status !== "running") return;
+  if (!confirm(
+    "Принудительная остановка завершит весь процесс сборки и на несколько секунд перезапустит UI. Продолжить?"
+  )) return;
+  const jobId = state.job.id;
+  if (state.es) {
+    state.es.close();
+    state.es = null;
+  }
+  setLogStatus("принудительная остановка…");
+  try {
+    await api(`/api/jobs/${jobId}/force-cancel`, { method: "POST" });
+  } catch (_) {
+    // The server can exit immediately after persisting the cancellation.
+  }
+  setLogStatus("UI перезапускается…");
+  for (let attempt = 0; attempt < 40; attempt += 1) {
+    await new Promise((resolve) => setTimeout(resolve, 500));
+    try {
+      await api("/api/health");
+      await restoreJob();
+      return;
+    } catch (_) {
+      /* wait for the detached replacement server */
+    }
+  }
+  setLogStatus("сервер не поднялся — обновите страницу");
+}
+
+async function resumeCurrentJob() {
+  const savedId = state.job && state.job.params
+    ? parseVideoId(state.job.params.url || "")
+    : "";
+  const savedMatchesSelection = !state.selected || savedId === state.selected.id;
+  if (state.job && state.job.can_resume && savedMatchesSelection &&
+      ["error", "cancelled", "interrupted"].includes(state.job.status)) {
+    const job = await api(`/api/jobs/${state.job.id}/resume`, { method: "POST" });
+    watchJob(job);
+    return;
+  }
+  if (state.selected && state.selected.can_resume) {
+    $("runFromCache").checked = true;
+    await startJob("/api/jobs/run", runBody(true));
+  }
 }
 
 function videoEncoder() {
@@ -94,6 +211,14 @@ async function startJob(path, body) {
   return job;
 }
 
+async function startShortlist(streamId, url) {
+  return startJob("/api/jobs/shortlist", {
+    stream_id: streamId || "",
+    url: url || "",
+    fresh: true,
+  });
+}
+
 function renderProjects() {
   const ul = $("projectList");
   ul.innerHTML = "";
@@ -105,7 +230,9 @@ function renderProjects() {
     btn.type = "button";
     const tags = [];
     if (p.has_highlight) tags.push('<span class="tag on">mp4</span>');
-    if (p.has_short) tags.push('<span class="tag on">short</span>');
+    if (p.has_short || p.shorts_count > 0) {
+      tags.push(`<span class="tag on">short${p.shorts_count > 1 ? "×" + p.shorts_count : ""}</span>`);
+    }
     if (p.has_short_captions) tags.push('<span class="tag on">captions</span>');
     if (p.youtube_id) tags.push('<span class="tag on">yt</span>');
     btn.innerHTML = `<span class="t">${esc(p.title || p.id)}</span>
@@ -127,6 +254,7 @@ function esc(s) {
 function newHighlight() {
   state.selected = null;
   state.cover = null;
+  state.shortPicks.clear();
   state.webcam.dragging = false;
   state.webcam.norm = null;
   $("runUrl").value = "";
@@ -147,6 +275,8 @@ function newHighlight() {
 }
 
 function applyProject(p) {
+  const changed = !state.selected || !p || state.selected.id !== p.id;
+  if (changed) state.shortPicks.clear();
   state.selected = p;
   const on = Boolean(p);
   for (const id of ["shortCard", "coversCard", "ytCard"]) {
@@ -156,6 +286,8 @@ function applyProject(p) {
   if (!p) {
     $("ytTags").value = "";
     $("ytTagsHint").textContent = "Через запятую. Пустое поле + сохранить для видео — взять общие теги.";
+    renderShortCandidates(null);
+    updateJobActions();
     return;
   }
   $("runUrl").value = p.url || "";
@@ -164,6 +296,128 @@ function applyProject(p) {
     ? `Залитый хайлайт: ${p.youtube_id}`
     : "Хайлайт на канал ещё не заливался из этой папки.";
   renderCovers(p);
+  renderShortCandidates(p);
+  updateJobActions();
+}
+
+function shortClock(seconds) {
+  const value = Math.max(0, Math.floor(Number(seconds) || 0));
+  const h = Math.floor(value / 3600);
+  const m = Math.floor((value % 3600) / 60);
+  const s = value % 60;
+  return h ? `${h}:${String(m).padStart(2, "0")}:${String(s).padStart(2, "0")}`
+    : `${m}:${String(s).padStart(2, "0")}`;
+}
+
+function renderShortCandidates(p) {
+  const root = $("shortCandidates");
+  const rows = (p && p.short_candidates) || [];
+  root.innerHTML = "";
+  $("shortCandidatesEmpty").hidden = rows.length > 0;
+  for (const item of rows) {
+    const row = document.createElement("div");
+    row.className = "short-candidate";
+    const checked = state.shortPicks.has(Number(item.rank));
+    const hasCrop = Array.isArray(item.game_crop_norm) && item.game_crop_norm.length === 4;
+    row.innerHTML = `<input class="short-pick" type="checkbox" ${checked ? "checked" : ""}>
+      <span class="copy">
+        <strong>#${Number(item.rank)} ${esc(item.title)}</strong>
+        <span class="cta">${esc(item.cta || "")}</span>
+        <span class="muted">${esc(item.reason || "")}</span>
+      </span>
+      <span class="tools">
+        <a href="${esc(item.stream_url)}" target="_blank" rel="noopener">${shortClock(item.start)} · ${Math.round(item.duration)}с</a>
+        <button type="button" class="crop-button">${hasCrop ? "Низ ✓" : "Выбрать низ"}</button>
+      </span>`;
+    const input = row.querySelector(".short-pick");
+    input.addEventListener("change", () => {
+      if (input.checked) state.shortPicks.add(Number(item.rank));
+      else state.shortPicks.delete(Number(item.rank));
+      $("btnShort").disabled = state.shortPicks.size === 0;
+    });
+    row.querySelector(".crop-button").addEventListener("click", () => {
+      openGameCrop(Number(item.rank)).catch((err) => alert(err.message));
+    });
+    root.appendChild(row);
+  }
+  $("btnShort").disabled = state.shortPicks.size === 0;
+}
+
+function drawGameCrop() {
+  if (!state.crop.norm) return;
+  const stage = $("cropStage");
+  const rect = $("cropRect");
+  const [left, top, right, bottom] = state.crop.norm;
+  rect.style.left = `${left * stage.clientWidth}px`;
+  rect.style.top = `${top * stage.clientHeight}px`;
+  rect.style.width = `${(right - left) * stage.clientWidth}px`;
+  rect.style.height = `${(bottom - top) * stage.clientHeight}px`;
+}
+
+async function openGameCrop(rank) {
+  if (!state.selected) return;
+  const data = await api(
+    `/api/projects/${encodeURIComponent(state.selected.id)}/short-candidates/${rank}/frame`
+  );
+  state.crop.rank = rank;
+  state.crop.norm = data.norm.slice();
+  $("cropTitle").textContent = `Нижняя область шортса #${rank}`;
+  const image = $("cropImg");
+  image.onload = () => {
+    drawGameCrop();
+    $("cropDlg").showModal();
+  };
+  image.src = `${data.src}?v=${Date.now()}`;
+}
+
+function bindGameCrop() {
+  const rect = $("cropRect");
+  rect.addEventListener("pointerdown", (event) => {
+    if (!state.crop.norm) return;
+    const box = rect.getBoundingClientRect();
+    state.crop.dragging = true;
+    state.crop.dx = event.clientX - box.left;
+    state.crop.dy = event.clientY - box.top;
+    rect.setPointerCapture(event.pointerId);
+  });
+  rect.addEventListener("pointermove", (event) => {
+    if (!state.crop.dragging || !state.crop.norm) return;
+    const stage = $("cropStage").getBoundingClientRect();
+    const width = state.crop.norm[2] - state.crop.norm[0];
+    const height = state.crop.norm[3] - state.crop.norm[1];
+    const left = Math.max(
+      0,
+      Math.min(1 - width, (event.clientX - stage.left - state.crop.dx) / stage.width)
+    );
+    const top = Math.max(
+      0,
+      Math.min(1 - height, (event.clientY - stage.top - state.crop.dy) / stage.height)
+    );
+    state.crop.norm = [left, top, left + width, top + height];
+    drawGameCrop();
+  });
+  const stop = () => { state.crop.dragging = false; };
+  rect.addEventListener("pointerup", stop);
+  rect.addEventListener("pointercancel", stop);
+  window.addEventListener("resize", drawGameCrop);
+  $("btnCropSave").addEventListener("click", async () => {
+    if (!state.selected || !state.crop.norm || !state.crop.rank) return;
+    try {
+      const rank = state.crop.rank;
+      const result = await api(
+        `/api/projects/${encodeURIComponent(state.selected.id)}/short-candidates/${rank}/crop`,
+        { method: "POST", body: JSON.stringify({ norm: state.crop.norm }) }
+      );
+      const item = (state.selected.short_candidates || []).find(
+        (candidate) => Number(candidate.rank) === Number(rank)
+      );
+      if (item) item.game_crop_norm = result.norm;
+      $("cropDlg").close();
+      renderShortCandidates(state.selected);
+    } catch (err) {
+      alert(err.message);
+    }
+  });
 }
 
 function renderCovers(p) {
@@ -351,20 +605,78 @@ function bindWebcam() {
   });
 }
 
-function confirmUpload(target) {
+async function confirmUpload(target) {
   if (!state.selected) return;
+  const extra = $("confirmSchedule");
+  extra.hidden = true;
+  extra.innerHTML = "";
+  $("confirmOk").disabled = false;
+  $("confirmOk").textContent = "Загрузить";
+  $("confirmWarn").textContent =
+    "Само ничего не заливается. Это отправит mp4 на канал выбранной приватностью.";
+  if (target === "highlight") {
+    let plan;
+    try {
+      plan = await api(`/api/projects/${encodeURIComponent(state.selected.id)}/publish-plan`);
+    } catch (err) {
+      alert(err.message);
+      return;
+    }
+    const reuse = plan.reused ? " (тот же день, повтор этого стрима)" : "";
+    $("confirmTitle").textContent = "Запланировать хайлайт и шортсы?";
+    $("confirmText").textContent =
+      `${plan.title} → public в слот МСК. Хайлайт: ${plan.highlight.label}${reuse}.`;
+    extra.innerHTML = renderScheduleTable(plan);
+    extra.hidden = false;
+    $("confirmWarn").textContent =
+      "Заливка private + publishAt. В слот ролики станут public. " + (plan.quota_note || "");
+    $("confirmOk").textContent = "Запланировать";
+    if (!plan.has_highlight) {
+      $("confirmOk").disabled = true;
+      $("confirmText").textContent = "Нет highlight.mp4 — сначала соберите хайлайт.";
+    }
+    state.pendingUpload = {
+      target: "highlight",
+      bundle: true,
+      base_date: plan.base_date,
+    };
+    $("confirmDlg").showModal();
+    return;
+  }
   const privacy = $("ytPrivacy").value;
   const labels = {
-    highlight: "хайлайт (highlight.mp4)",
     short: "шортс (short.mp4)",
     short_captions: "шортс с текстом (short_captions.mp4)",
   };
   const label = labels[target] || target;
   $("confirmTitle").textContent = `Загрузить ${label}?`;
   $("confirmText").textContent =
-    `${state.selected.title} → канал, privacy=${privacy}. Это отправит файл через YouTube API.`;
-  state.pendingUpload = target;
+    `${state.selected.title} → канал, privacy=${privacy}. Без сетки расписания, сразу.`;
+  state.pendingUpload = { target, bundle: false };
   $("confirmDlg").showModal();
+}
+
+function renderScheduleTable(plan) {
+  const rows = [
+    `<tr><td>хайлайт</td><td>${esc(plan.highlight.label)}</td><td>highlight.mp4</td></tr>`,
+  ];
+  for (const s of plan.shorts || []) {
+    const capOk = s.has_short_captions;
+    const plainOk = s.has_short;
+    const def = s.default_file || (capOk ? "short_captions" : "short");
+    const hooks = s.include_hooks ? "хуки" : "story";
+    rows.push(`<tr>
+      <td>шортс ${s.rank} (${hooks})<br><span class="muted">${esc(s.title || "")}</span></td>
+      <td>${esc(s.label || "")}</td>
+      <td>
+        <select data-rank="${s.rank}">
+          <option value="short_captions"${def === "short_captions" ? " selected" : ""}${capOk ? "" : " disabled"}>short_captions.mp4</option>
+          <option value="short"${def === "short" ? " selected" : ""}${plainOk ? "" : " disabled"}>short.mp4</option>
+        </select>
+      </td>
+    </tr>`);
+  }
+  return `<table><thead><tr><th>ролик</th><th>когда</th><th>файл</th></tr></thead><tbody>${rows.join("")}</tbody></table>`;
 }
 
 async function refreshAll() {
@@ -386,28 +698,45 @@ function bind() {
   $("btnHome").addEventListener("click", newHighlight);
   $("btnRun").addEventListener("click", async () => {
     try {
-      await startJob("/api/jobs/run", {
-        url: $("runUrl").value,
-        quality: Number($("runQuality").value),
-        duration: Number($("runDuration").value),
-        keep_plan: $("runKeepPlan").checked,
-        from_cache: $("runFromCache").checked,
-        no_short: $("runNoShort").checked,
-        video_encoder: videoEncoder(),
-      });
+      await startJob("/api/jobs/run", runBody());
     } catch (err) {
       alert(err.message);
     }
+  });
+  $("btnShortlistUrl").addEventListener("click", async () => {
+    try {
+      await startShortlist("", $("runUrl").value);
+    } catch (err) {
+      alert(err.message);
+    }
+  });
+  $("btnShortlistProject").addEventListener("click", async () => {
+    if (!state.selected) return;
+    try {
+      await startShortlist(state.selected.id, state.selected.url);
+    } catch (err) {
+      alert(err.message);
+    }
+  });
+  $("btnJobCancel").addEventListener("click", () => {
+    cancelCurrentJob().catch((err) => alert(err.message));
+  });
+  $("btnJobForceCancel").addEventListener("click", () => {
+    forceCancelCurrentJob().catch((err) => alert(err.message));
+  });
+  $("btnJobResume").addEventListener("click", () => {
+    resumeCurrentJob().catch((err) => alert(err.message));
   });
   $("btnShort").addEventListener("click", async () => {
     if (!state.selected) return;
     try {
       await startJob("/api/jobs/short", {
         stream_id: state.selected.id,
-        quality: Number($("shortQuality").value),
-        fresh: $("shortFresh").checked,
-        skip_download: $("shortSkipDl").checked,
+        quality: 1080,
+        fresh: false,
+        skip_download: false,
         highlight_id: $("shortHighlightId").value || null,
+        selected_ranks: Array.from(state.shortPicks).sort((a, b) => a - b),
         video_encoder: videoEncoder(),
       });
     } catch (err) {
@@ -478,11 +807,12 @@ function bind() {
   $("btnUploadShort").addEventListener("click", () => confirmUpload("short"));
   $("btnUploadShortCap").addEventListener("click", () => confirmUpload("short_captions"));
   $("confirmDlg").addEventListener("close", async () => {
-    const target = state.pendingUpload;
+    const pending = state.pendingUpload;
     state.pendingUpload = null;
-    if ($("confirmDlg").returnValue !== "ok" || !target || !state.selected) return;
+    if ($("confirmDlg").returnValue !== "ok" || !pending || !state.selected) return;
+    const target = pending.target || pending;
     try {
-      await startJob("/api/jobs/upload", {
+      const body = {
         stream_id: state.selected.id,
         target,
         privacy: $("ytPrivacy").value,
@@ -490,7 +820,16 @@ function bind() {
         package: $("ytPackage").value === "1",
         cover_name: state.cover,
         tags: tagsText(),
-      });
+      };
+      if (pending.bundle) {
+        body.bundle = true;
+        body.base_date = pending.base_date;
+        body.short_picks = [...document.querySelectorAll("#confirmSchedule select[data-rank]")].map((el) => ({
+          rank: Number(el.getAttribute("data-rank")),
+          file: el.value,
+        }));
+      }
+      await startJob("/api/jobs/upload", body);
     } catch (err) {
       alert(err.message);
     }
@@ -514,8 +853,9 @@ function bind() {
     }
   });
   bindWebcam();
+  bindGameCrop();
 }
 
 bindEncoder();
 bind();
-refreshAll().then(loadUploads).catch(() => {});
+refreshAll().then(() => Promise.all([loadUploads(), restoreJob()])).catch(() => {});

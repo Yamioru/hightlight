@@ -228,12 +228,48 @@ button.ghost { background: transparent; }
 .covers img { width: 100%; aspect-ratio: 16/9; object-fit: cover; display: block; }
 .covers span { padding: 0.3rem 0.45rem; font-size: 0.75rem; }
 
+.short-candidates { display: grid; gap: 0.55rem; margin: 0.8rem 0; }
+.short-candidate {
+  display: grid;
+  grid-template-columns: auto 1fr auto;
+  gap: 0.65rem;
+  align-items: start;
+  padding: 0.65rem;
+  border: 1px solid var(--line);
+  border-radius: 8px;
+  background: var(--bg);
+}
+.short-candidate .copy { display: grid; gap: 0.18rem; }
+.short-candidate .cta { color: var(--accent); font-size: 0.82rem; }
+.short-candidate .tools { display: grid; gap: 0.35rem; justify-items: end; }
+.short-candidate a { white-space: nowrap; font-size: 0.8rem; }
+.short-candidate button { padding: 0.3rem 0.5rem; font-size: 0.75rem; }
+
+.crop-modal { max-width: 920px; }
+.crop-stage {
+  position: relative;
+  overflow: hidden;
+  background: #080808;
+  user-select: none;
+}
+.crop-stage img { display: block; width: 100%; height: auto; pointer-events: none; }
+.crop-rect {
+  position: absolute;
+  border: 3px solid #f5d90a;
+  background: rgba(245, 217, 10, 0.12);
+  box-shadow: 0 0 0 9999px rgba(0, 0, 0, 0.28);
+  cursor: move;
+  touch-action: none;
+}
+
 .log-panel {
   border-top: 1px solid var(--line);
   background: #0e0d0c;
   padding: 0.6rem 1.1rem 1rem;
 }
-.log-head { display: flex; justify-content: space-between; margin-bottom: 0.4rem; }
+.log-head { display: flex; justify-content: space-between; align-items: center; gap: 0.6rem; margin-bottom: 0.4rem; }
+.log-actions { display: flex; align-items: center; justify-content: flex-end; gap: 0.45rem; flex-wrap: wrap; }
+button.compact { padding: 0.3rem 0.55rem; font-size: 0.78rem; }
 .log {
   margin: 0;
   height: 180px;
@@ -253,12 +289,17 @@ dialog {
   color: var(--text);
   border-radius: 12px;
   padding: 0;
-  max-width: 460px;
+  max-width: 640px;
+  width: calc(100vw - 2rem);
 }
 dialog::backdrop { background: rgba(0,0,0,0.55); }
 .modal { padding: 1.2rem 1.3rem 1rem; }
 .modal menu { display: flex; justify-content: flex-end; gap: 0.5rem; padding: 0; margin: 1rem 0 0; }
 .warn { color: var(--danger); font-size: 0.9rem; }
+.sched { margin: 0.8rem 0; overflow-x: auto; }
+.sched table { width: 100%; border-collapse: collapse; font-size: 0.88rem; }
+.sched th, .sched td { text-align: left; padding: 0.35rem 0.4rem; border-bottom: 1px solid var(--line); vertical-align: top; }
+.sched select { max-width: 12rem; }
 
 @media (max-width: 860px) {
   .layout { grid-template-columns: 1fr; }
