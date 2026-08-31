@@ -11,6 +11,7 @@ from highlight.config import (
     HOOK_ONSET_LOOKBACK,
     HOOK_SYLLABLE_BLEED,
     NEXT_UTTERANCE_GUARD,
+    NEXT_UTTERANCE_MIN,
     PAD_BEFORE,
     SPEECH_END_PAD,
     VAD_EDGE_PAD,
@@ -137,6 +138,14 @@ def _utterance_floor_ceil(
     floor = first.start if first else start
     ceil = last.end if last else end
     return floor, ceil
+
+
+def speech_segments(wav_path: Path, t0: float, t1: float) -> list[tuple[float, float]]:
+    """Speech/vocal activity in [t0, t1] as absolute times. Empty if VAD unavailable."""
+    model, get_ts = _load_vad()
+    if model is None or get_ts is None:
+        return []
+    return _speech_in(wav_path, t0, t1, model, get_ts)
 
 
 def _load_vad() -> tuple[Any, Any]:

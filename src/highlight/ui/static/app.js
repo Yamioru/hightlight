@@ -10,6 +10,7 @@ const state = {
   crop: { rank: null, norm: null, dragging: false, dx: 0, dy: 0 },
   webcam: { dragging: false, x0: 0, y0: 0, x1: 0, y1: 0, norm: null },
   pendingUpload: null,
+  previewTimer: 0,
 };
 
 async function api(path, opts) {
@@ -79,7 +80,10 @@ function watchJob(job) {
     } catch {
       return;
     }
-    if (payload.line) logLine(payload.line);
+    if (payload.line) {
+      logLine(payload.line);
+      if (/готово:/i.test(payload.line)) schedulePreviewRefresh();
+    }
     if (payload.status) {
       state.job.status = payload.status;
       state.job.error = payload.error || "";
@@ -96,6 +100,7 @@ function watchJob(job) {
         refreshAll().then(() => {
           const id = parseVideoId($("runUrl").value);
           if (id && state.projects.some((p) => p.id === id)) selectProject(id);
+          maybeQueueDraft(job, payload.result);
         });
       }
     }
@@ -219,6 +224,32 @@ async function startShortlist(streamId, url) {
   });
 }
 
+async function startDraft(streamId) {
+  if (!streamId) return null;
+  return startJob("/api/jobs/short-draft", {
+    stream_id: streamId,
+    video_encoder: videoEncoder(),
+  });
+}
+
+function maybeQueueDraft(job, result) {
+  if (!job || job.kind === "short_draft") return;
+  const params = job.params || {};
+  const afterShortlist = job.kind === "shortlist";
+  const afterPreview = job.kind === "run"
+    && Number(params.quality) === 240
+    && !params.no_short;
+  if (!afterShortlist && !afterPreview) return;
+  if (afterShortlist && result && Number(result.candidates) === 0) return;
+  const streamId = (result && result.stream_id)
+    || params.stream_id
+    || parseVideoId(params.url || $("runUrl").value)
+    || (state.selected && state.selected.id)
+    || "";
+  if (!streamId) return;
+  startDraft(streamId).catch((err) => alert(err.message));
+}
+
 function renderProjects() {
   const ul = $("projectList");
   ul.innerHTML = "";
@@ -230,6 +261,9 @@ function renderProjects() {
     btn.type = "button";
     const tags = [];
     if (p.has_highlight) tags.push('<span class="tag on">mp4</span>');
+    if ((p.draft_shorts || []).length) {
+      tags.push(`<span class="tag on">draft×${p.draft_shorts.length}</span>`);
+    }
     if (p.has_short || p.shorts_count > 0) {
       tags.push(`<span class="tag on">short${p.shorts_count > 1 ? "×" + p.shorts_count : ""}</span>`);
     }
@@ -269,6 +303,7 @@ function newHighlight() {
   $("btnWebcamSave").disabled = true;
   $("coversGrid").innerHTML = "";
   applyProject(null);
+  renderPreview(null);
   renderProjects();
   $("assembleCard").scrollIntoView({ behavior: "smooth", block: "start" });
   $("runUrl").focus();
@@ -287,6 +322,7 @@ function applyProject(p) {
     $("ytTags").value = "";
     $("ytTagsHint").textContent = "Через запятую. Пустое поле + сохранить для видео — взять общие теги.";
     renderShortCandidates(null);
+    renderPreview(null);
     updateJobActions();
     return;
   }
@@ -297,6 +333,7 @@ function applyProject(p) {
     : "Хайлайт на канал ещё не заливался из этой папки.";
   renderCovers(p);
   renderShortCandidates(p);
+  renderPreview(p);
   updateJobActions();
 }
 
@@ -319,9 +356,10 @@ function renderShortCandidates(p) {
     row.className = "short-candidate";
     const checked = state.shortPicks.has(Number(item.rank));
     const hasCrop = Array.isArray(item.game_crop_norm) && item.game_crop_norm.length === 4;
+    const draftMark = item.has_draft ? '<span class="tag on">черновик</span>' : "";
     row.innerHTML = `<input class="short-pick" type="checkbox" ${checked ? "checked" : ""}>
       <span class="copy">
-        <strong>#${Number(item.rank)} ${esc(item.title)}</strong>
+        <strong>#${Number(item.rank)} ${esc(item.title)}</strong>${draftMark}
         <span class="cta">${esc(item.cta || "")}</span>
         <span class="muted">${esc(item.reason || "")}</span>
       </span>
@@ -341,6 +379,75 @@ function renderShortCandidates(p) {
     root.appendChild(row);
   }
   $("btnShort").disabled = state.shortPicks.size === 0;
+  const btnDraft = $("btnShortDraft");
+  if (btnDraft) btnDraft.disabled = rows.length === 0;
+}
+
+function schedulePreviewRefresh() {
+  if (state.previewTimer) return;
+  state.previewTimer = setTimeout(() => {
+    state.previewTimer = 0;
+    refreshPreview().catch(() => {});
+  }, 800);
+}
+
+async function refreshPreview() {
+  const id = (state.selected && state.selected.id) || parseVideoId($("runUrl").value);
+  if (!id) return;
+  const p = await api(`/api/projects/${encodeURIComponent(id)}`);
+  const idx = state.projects.findIndex((x) => x.id === p.id);
+  if (idx >= 0) state.projects[idx] = p;
+  else state.projects.unshift(p);
+  if (state.selected && state.selected.id !== p.id) return;
+  state.selected = p;
+  renderPreview(p);
+  renderShortCandidates(p);
+  renderProjects();
+}
+
+function renderPreview(p) {
+  const root = $("previewGrid");
+  const empty = $("previewEmpty");
+  if (!root || !empty) return;
+  const items = (p && p.preview) || [];
+  empty.hidden = items.length > 0;
+  if (!items.length) {
+    root.innerHTML = "";
+    return;
+  }
+  const seen = new Set();
+  for (const item of items) {
+    const key = String(item.key || `${item.kind}-${item.rank}`);
+    seen.add(key);
+    let card = root.querySelector(`[data-key="${cssEscape(key)}"]`);
+    if (card) continue;
+    card = document.createElement("article");
+    card.className = "preview-card";
+    card.dataset.key = key;
+    const portrait = item.portrait !== false && item.kind !== "highlight";
+    card.innerHTML = `<video class="${portrait ? "portrait" : "landscape"}" controls preload="metadata" muted playsinline></video>
+      <span>${esc(item.label || item.title || "")}</span>`;
+    const video = card.querySelector("video");
+    video.src = item.src;
+    video.addEventListener("play", () => {
+      root.querySelectorAll("video").forEach((other) => {
+        if (other !== video) {
+          other.muted = true;
+          other.pause();
+        }
+      });
+      video.muted = false;
+    });
+    root.appendChild(card);
+  }
+  for (const card of [...root.children]) {
+    if (!seen.has(card.dataset.key)) card.remove();
+  }
+}
+
+function cssEscape(value) {
+  if (window.CSS && CSS.escape) return CSS.escape(value);
+  return String(value).replace(/"/g, '\\"');
 }
 
 function drawGameCrop() {
@@ -714,6 +821,16 @@ function bind() {
     if (!state.selected) return;
     try {
       await startShortlist(state.selected.id, state.selected.url);
+    } catch (err) {
+      alert(err.message);
+    }
+  });
+  $("btnShortDraft").addEventListener("click", async () => {
+    const streamId = (state.selected && state.selected.id)
+      || parseVideoId($("runUrl").value);
+    if (!streamId) return;
+    try {
+      await startDraft(streamId);
     } catch (err) {
       alert(err.message);
     }

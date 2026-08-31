@@ -14,6 +14,7 @@ from yt_dlp.networking import Request
 from yt_dlp.utils import download_range_func
 
 from highlight.config import (
+    DEFAULT_YT_CATEGORY_ID,
     FULL_SOURCE_MAX_HEIGHT,
     check_cancelled,
     ffmpeg_vencode,
@@ -138,6 +139,123 @@ def _ydl_base(*, quiet: bool = True) -> dict:
     return opts
 
 
+_YT_CATEGORY_NAMES: dict[str, str] = {
+    "film & animation": "1",
+    "autos & vehicles": "2",
+    "music": "10",
+    "pets & animals": "15",
+    "sports": "17",
+    "short movies": "18",
+    "travel & events": "19",
+    "gaming": "20",
+    "videoblogging": "21",
+    "people & blogs": "22",
+    "comedy": "23",
+    "entertainment": "24",
+    "news & politics": "25",
+    "howto & style": "26",
+    "how to & style": "26",
+    "education": "27",
+    "science & technology": "28",
+    "nonprofits & activism": "29",
+    "movies": "30",
+    "anime/animation": "31",
+    "action/adventure": "32",
+    "classics": "33",
+    "documentary": "35",
+    "drama": "36",
+    "family": "37",
+    "foreign": "38",
+    "horror": "39",
+    "sci-fi/fantasy": "40",
+    "thriller": "41",
+    "shorts": "42",
+    "shows": "43",
+    "trailers": "44",
+}
+_YT_CATEGORY_IDS: dict[str, str] = {
+    "1": "Film & Animation",
+    "2": "Autos & Vehicles",
+    "10": "Music",
+    "15": "Pets & Animals",
+    "17": "Sports",
+    "19": "Travel & Events",
+    "20": "Gaming",
+    "22": "People & Blogs",
+    "23": "Comedy",
+    "24": "Entertainment",
+    "25": "News & Politics",
+    "26": "Howto & Style",
+    "27": "Education",
+    "28": "Science & Technology",
+    "29": "Nonprofits & Activism",
+}
+
+
+def category_from_ydl(info: dict | None) -> tuple[str, str]:
+    """YouTube categoryId + display name from yt-dlp info. Default Gaming."""
+    raw = info or {}
+    cid = str(raw.get("category_id") or raw.get("categoryId") or "").strip()
+    if cid.isdigit() and cid in _YT_CATEGORY_IDS:
+        return cid, _YT_CATEGORY_IDS[cid]
+    names: list[str] = []
+    cats = raw.get("categories") or []
+    if isinstance(cats, list):
+        names.extend(str(x) for x in cats if x)
+    single = raw.get("category")
+    if single:
+        names.append(str(single))
+    for name in names:
+        mapped = _YT_CATEGORY_NAMES.get(name.strip().casefold())
+        if mapped:
+            return mapped, _YT_CATEGORY_IDS.get(mapped, name.strip())
+    return DEFAULT_YT_CATEGORY_ID, _YT_CATEGORY_IDS[DEFAULT_YT_CATEGORY_ID]
+
+
+def complete_stream_meta(
+    meta: VideoMeta,
+    info: dict | None = None,
+    *,
+    cached: dict | None = None,
+    detect_game: bool = True,
+) -> VideoMeta:
+    """Fill category from yt-dlp; game name from cache or a small Gemini call."""
+    if info:
+        cid, cname = category_from_ydl(info)
+        meta.category_id = cid
+        meta.category_name = cname
+    cached = cached if isinstance(cached, dict) else {}
+    if cached.get("category_id") and not info:
+        cid = str(cached.get("category_id") or "").strip()
+        if cid.isdigit():
+            meta.category_id = cid
+            meta.category_name = str(
+                cached.get("category_name") or _YT_CATEGORY_IDS.get(cid, "")
+            )
+    if "game" in cached:
+        meta.game = str(cached.get("game") or "").strip()
+        meta.game_en = str(cached.get("game_en") or "").strip()
+        return meta
+    if not detect_game or meta.game:
+        return meta
+    from highlight.selector import detect_stream_game
+
+    tags = [str(x) for x in ((info or {}).get("tags") or []) if str(x).strip()]
+    desc = str((info or {}).get("description") or "")[:1500]
+    try:
+        game, game_en = detect_stream_game(
+            title=meta.title,
+            tags=tags,
+            description=desc,
+            category_name=meta.category_name,
+        )
+        meta.game = game
+        meta.game_en = game_en
+    except Exception:
+        pass
+    return meta
+
+
 def extract_meta(url: str) -> tuple[VideoMeta, dict]:
     opts = {
         **_ydl_base(),
@@ -153,6 +271,7 @@ def extract_meta(url: str) -> tuple[VideoMeta, dict]:
         if not entries:
             raise RuntimeError("Плейлист пустой.")
         info = entries[0]
+    cid, cname = category_from_ydl(info)
     meta = VideoMeta(
         id=str(info.get("id") or ""),
         title=str(info.get("title") or "stream"),
@@ -160,6 +279,8 @@ def extract_meta(url: str) -> tuple[VideoMeta, dict]:
         url=url,
         uploader=str(info.get("uploader") or info.get("channel") or ""),
         webpage_url=str(info.get("webpage_url") or url),
+        category_id=cid,
+        category_name=cname,
     )
     if not meta.id:
         raise RuntimeError("У видео нет id.")

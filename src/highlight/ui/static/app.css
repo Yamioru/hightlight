@@ -13,12 +13,14 @@
 }
 
 * { box-sizing: border-box; }
-html, body { margin: 0; min-height: 100%; }
+html, body { margin: 0; height: 100%; }
 body {
   font: 15px/1.45 "Segoe UI", system-ui, sans-serif;
   background: var(--bg);
   color: var(--text);
   letter-spacing: 0.01em;
+  display: flex;
+  flex-direction: column;
 }
 
 code {
@@ -38,6 +40,7 @@ code {
   position: sticky;
   top: 0;
   z-index: 5;
+  flex: 0 0 auto;
 }
 .brand {
   display: flex;
@@ -91,13 +94,16 @@ code {
 
 .layout {
   display: grid;
-  grid-template-columns: 280px 1fr;
-  min-height: calc(100vh - 220px);
+  grid-template-columns: 280px minmax(520px, 1fr) minmax(420px, 1fr);
+  flex: 1;
+  min-height: 0;
 }
 .side {
   border-right: 1px solid var(--line);
   background: #161512;
   padding: 1rem 0.75rem 2rem;
+  min-height: 0;
+  overflow: auto;
 }
 .side-head {
   display: flex;
@@ -107,7 +113,7 @@ code {
   gap: 0.5rem;
 }
 .side-actions { display: flex; align-items: center; gap: 0.35rem; }
-.side h2, .card h2, .card h3, .modal h2 {
+.side h2, .card h2, .card h3, .modal h2, .preview-panel h2 {
   margin: 0 0 0.35rem;
   font-size: 0.95rem;
   font-weight: 650;
@@ -138,7 +144,7 @@ code {
 }
 .tag.on { color: var(--ok); background: #1d2a20; }
 
-.main { padding: 1.1rem 1.25rem 2rem; max-width: 880px; }
+.main { padding: 1.1rem 1.25rem 2rem; min-width: 0; overflow: auto; }
 .card {
   background: var(--panel);
   border: 1px solid var(--line);
@@ -240,6 +246,8 @@ button.ghost { background: transparent; }
   background: var(--bg);
 }
 .short-candidate .copy { display: grid; gap: 0.18rem; }
+.short-candidate .copy strong { display: inline; }
+.short-candidate .copy .tag { margin-left: 0.35rem; vertical-align: middle; }
 .short-candidate .cta { color: var(--accent); font-size: 0.82rem; }
 .short-candidate .tools { display: grid; gap: 0.35rem; justify-items: end; }
 .short-candidate a { white-space: nowrap; font-size: 0.8rem; }
@@ -263,16 +271,17 @@ button.ghost { background: transparent; }
 }
 
 .log-panel {
-  border-top: 1px solid var(--line);
+  border-bottom: 1px solid var(--line);
   background: #0e0d0c;
-  padding: 0.6rem 1.1rem 1rem;
+  padding: 0.6rem 1.1rem 0.85rem;
+  flex: 0 0 auto;
 }
 .log-head { display: flex; justify-content: space-between; align-items: center; gap: 0.6rem; margin-bottom: 0.4rem; }
 .log-actions { display: flex; align-items: center; justify-content: flex-end; gap: 0.45rem; flex-wrap: wrap; }
 button.compact { padding: 0.3rem 0.55rem; font-size: 0.78rem; }
 .log {
   margin: 0;
-  height: 180px;
+  height: min(32vh, 280px);
   overflow: auto;
   background: #0a0908;
   border: 1px solid var(--line);
@@ -281,6 +290,46 @@ button.compact { padding: 0.3rem 0.55rem; font-size: 0.78rem; }
   font: 12px/1.4 Consolas, monospace;
   color: #c8c2b8;
   white-space: pre-wrap;
+}
+
+.workbench {
+  display: flex;
+  flex-direction: column;
+  min-width: 0;
+  min-height: 0;
+  border-left: 1px solid var(--line);
+  background: #161512;
+}
+.preview-panel {
+  flex: 1;
+  min-height: 0;
+  overflow: auto;
+  padding: 0.85rem 1.1rem 1.2rem;
+}
+.preview-panel h2 { margin-top: 0; }
+.preview-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(150px, 1fr));
+  gap: 0.7rem;
+}
+.preview-card {
+  background: var(--bg);
+  border: 1px solid var(--line);
+  border-radius: 8px;
+  overflow: hidden;
+}
+.preview-card video {
+  display: block;
+  width: 100%;
+  background: #080808;
+}
+.preview-card video.portrait { aspect-ratio: 9 / 16; object-fit: cover; }
+.preview-card video.landscape { aspect-ratio: 16 / 9; object-fit: cover; }
+.preview-card span {
+  display: block;
+  padding: 0.35rem 0.45rem 0.5rem;
+  font-size: 0.75rem;
+  color: var(--muted);
 }
 
 dialog {
@@ -301,6 +350,20 @@ dialog::backdrop { background: rgba(0,0,0,0.55); }
 .sched th, .sched td { text-align: left; padding: 0.35rem 0.4rem; border-bottom: 1px solid var(--line); vertical-align: top; }
 .sched select { max-width: 12rem; }
 
+@media (max-width: 1200px) {
+  .layout {
+    grid-template-columns: 280px 1fr;
+    overflow: auto;
+  }
+  .workbench {
+    grid-column: 1 / -1;
+    border-left: 0;
+    border-top: 1px solid var(--line);
+    height: auto;
+    max-height: none;
+  }
+  .log { height: 160px; }
+}
 @media (max-width: 860px) {
   .layout { grid-template-columns: 1fr; }
   .row { grid-template-columns: 1fr; }

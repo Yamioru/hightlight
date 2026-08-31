@@ -67,12 +67,15 @@ def project_payload(root: Path, stream_id: str) -> dict[str, Any]:
     if covers_dir.is_dir():
         covers = sorted(p.name for p in covers_dir.glob("*.jpg") if p.is_file())
     yt_id = load_highlight_youtube_id(hl) if hl.is_dir() else ""
-    shorts = _shorts_payload(hl)
+    shorts = _shorts_payload(hl, stream_id)
+    draft_shorts = _draft_shorts_payload(hl, stream_id)
+    draft_by_rank = {int(row["rank"]): row for row in draft_shorts}
     short_candidates = []
     for plan_row in load_short_candidates(hl):
         story = plan_row.story
         if story is None:
             continue
+        draft = draft_by_rank.get(int(plan_row.rank))
         short_candidates.append(
             {
                 "rank": plan_row.rank,
@@ -83,6 +86,8 @@ def project_payload(root: Path, stream_id: str) -> dict[str, Any]:
                 "end": story.end,
                 "duration": story.duration,
                 "game_crop_norm": list(plan_row.game_crop_norm or []),
+                "has_draft": bool(draft),
+                "draft_src": (draft or {}).get("src") or "",
                 "stream_url": (
                     f"https://youtu.be/{stream_id}?t={max(0, int(story.start))}"
                 ),
@@ -94,6 +99,14 @@ def project_payload(root: Path, stream_id: str) -> dict[str, Any]:
             mtime = work.stat().st_mtime
         except OSError:
             mtime = 0.0
+    highlight_mp4 = hl / "highlight.mp4"
+    preview = _preview_payload(
+        stream_id,
+        title,
+        highlight_mp4 if highlight_mp4.is_file() else None,
+        draft_shorts,
+        shorts,
+    )
     return {
         "id": stream_id,
         "title": title,
@@ -101,8 +114,8 @@ def project_payload(root: Path, stream_id: str) -> dict[str, Any]:
         "uploader": str(meta.get("uploader") or ""),
         "mtime": mtime,
         "url": f"https://www.youtube.com/watch?v={stream_id}",
-        "has_highlight": (hl / "highlight.mp4").is_file(),
-        "can_resume": bool(meta) and not (hl / "highlight.mp4").is_file(),
+        "has_highlight": highlight_mp4.is_file(),
+        "can_resume": bool(meta) and not highlight_mp4.is_file(),
         "has_highlight_json": (hl / "highlight.json").is_file(),
         "has_cover": (hl / "cover.jpg").is_file(),
         "has_title": (hl / "title.txt").is_file(),
@@ -112,6 +125,8 @@ def project_payload(root: Path, stream_id: str) -> dict[str, Any]:
         "has_short_cover": (short / "cover.jpg").is_file(),
         "shorts": shorts,
         "shorts_count": len(shorts),
+        "draft_shorts": draft_shorts,
+        "preview": preview,
         "short_candidates": short_candidates,
         "has_webcam_box": (hl / "webcam_box.json").is_file(),
         "youtube_id": yt_id,
@@ -125,7 +140,85 @@ def project_payload(root: Path, stream_id: str) -> dict[str, Any]:
     }
 
 
-def _shorts_payload(hl: Path) -> list[dict[str, Any]]:
+def _file_src(stream_id: str, rel: str) -> str:
+    return f"/api/files/{stream_id}/{rel.replace(chr(92), '/')}"
+
+
+def _draft_shorts_payload(hl: Path, stream_id: str) -> list[dict[str, Any]]:
+    root = hl / "shorts_draft"
+    if not root.is_dir():
+        return []
+    out: list[dict[str, Any]] = []
+    for child in sorted(root.iterdir(), key=lambda p: p.name):
+        if not child.is_dir() or not child.name.isdigit():
+            continue
+        mp4 = child / "short.mp4"
+        if not mp4.is_file():
+            continue
+        rank = int(child.name)
+        out.append(
+            {
+                "rank": rank,
+                "title": _first_line(child / "title.txt") or f"#{rank}",
+                "src": _file_src(stream_id, f"highlight/shorts_draft/{rank}/short.mp4"),
+            }
+        )
+    return out
+
+
+def _preview_payload(
+    stream_id: str,
+    title: str,
+    highlight_mp4: Path | None,
+    draft_shorts: list[dict[str, Any]],
+    shorts: list[dict[str, Any]],
+) -> list[dict[str, Any]]:
+    items: list[dict[str, Any]] = []
+    if highlight_mp4 is not None:
+        items.append(
+            {
+                "key": "highlight",
+                "kind": "highlight",
+                "rank": 0,
+                "title": title,
+                "label": "хайлайт",
+                "src": _file_src(stream_id, "highlight/highlight.mp4"),
+                "portrait": False,
+            }
+        )
+    for row in draft_shorts:
+        rank = int(row["rank"])
+        items.append(
+            {
+                "key": f"draft-{rank}",
+                "kind": "draft",
+                "rank": rank,
+                "title": row.get("title") or f"#{rank}",
+                "label": f"черновик #{rank}",
+                "src": row["src"],
+                "portrait": True,
+            }
+        )
+    for row in shorts:
+        if not row.get("has_short"):
+            continue
+        rank = int(row["rank"])
+        rel = f"highlight/{row['dir']}/short.mp4"
+        items.append(
+            {
+                "key": f"final-{rank}",
+                "kind": "final",
+                "rank": rank,
+                "title": row.get("title") or f"#{rank}",
+                "label": f"1080p #{rank}",
+                "src": _file_src(stream_id, rel),
+                "portrait": True,
+            }
+        )
+    return items
+
+
+def _shorts_payload(hl: Path, stream_id: str = "") -> list[dict[str, Any]]:
     rows = load_shorts_index(hl)
     out: list[dict[str, Any]] = []
     for row in rows:
@@ -134,6 +227,7 @@ def _shorts_payload(hl: Path) -> list[dict[str, Any]]:
         has_cap = (folder / "short_captions.mp4").is_file()
         default = "short_captions" if has_cap else ("short" if has_plain else "")
         title = str(row.get("title") or "").strip() or _first_line(folder / "title.txt")
+        rel = f"highlight/{str(row['dir']).replace(chr(92), '/')}/short.mp4"
         out.append(
             {
                 "rank": int(row["rank"]),
@@ -145,6 +239,7 @@ def _shorts_payload(hl: Path) -> list[dict[str, Any]]:
                 "has_title": (folder / "title.txt").is_file(),
                 "has_cover": (folder / "cover.jpg").is_file(),
                 "default_file": default,
+                "src": _file_src(stream_id, rel) if stream_id and has_plain else "",
             }
         )
     return out

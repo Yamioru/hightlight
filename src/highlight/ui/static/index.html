@@ -4,7 +4,7 @@
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <title>Highlight</title>
-  <link rel="stylesheet" href="/static/app.css?v=20260827-auto-duration">
+  <link rel="stylesheet" href="/static/app.css?v=20260828-draft-preview">
 </head>
 <body>
   <header class="top">
@@ -68,7 +68,7 @@
 
       <section class="card dim" id="shortCard">
         <h2>TOP-10 моментов для шортсов</h2>
-        <p class="lede">Список можно собрать отдельно по всему стриму — готовый хайлайт и его превью не нужны. Отметьте моменты, затем вручную выделите вебку: выбранные шортсы соберутся сразу в 1080p.</p>
+        <p class="lede">Сначала собираются <strong>черновики всех 10</strong> в низком качестве с авто-вебкой и низом — сразу после TOP-10 или кнопкой. Превью справа. Для 1080p отметьте нужные, задайте вебку и низ, затем соберите выбранные.</p>
         <button type="button" id="btnShortlistProject">Собрать заново по всему стриму</button>
         <div id="shortCandidates" class="short-candidates"></div>
         <p class="hint" id="shortCandidatesEmpty">Сначала соберите 240p-превью, чтобы Gemini подготовил TOP-10.</p>
@@ -76,11 +76,12 @@
           <input id="shortHighlightId" type="text" placeholder="N8S7JqvzZio — не id стрима">
         </label>
         <div class="actions">
+          <button type="button" id="btnShortDraft" disabled>Собрать черновики всех 10</button>
           <button type="button" class="primary" id="btnShort" disabled>Собрать выбранные в 1080p</button>
         </div>
 
-        <h3>Вебка</h3>
-        <p class="lede">Обведите область на кадре. Пишется тот же <code>webcam_box.json</code>, что и в CLI.</p>
+        <h3>Вебка для 1080p</h3>
+        <p class="lede">Нужна только для финала. Обведите область на кадре. Пишется тот же <code>webcam_box.json</code>, что и в CLI.</p>
         <div class="webcam-wrap">
           <div class="webcam-stage" id="webcamStage">
             <img id="webcamImg" alt="Кадр для вебки" hidden>
@@ -163,20 +164,28 @@
         <p class="hint" id="ytHint"></p>
       </section>
     </main>
-  </div>
 
-  <section class="log-panel">
-    <div class="log-head">
-      <strong id="logTitle">Лог</strong>
-      <div class="log-actions">
-        <span class="muted" id="logStatus">нет задачи</span>
-        <button type="button" class="danger compact" id="btnJobCancel" hidden>Остановить</button>
-        <button type="button" class="danger compact" id="btnJobForceCancel" hidden>Остановить сейчас</button>
-        <button type="button" class="compact" id="btnJobResume" hidden>Продолжить с последней точки</button>
-      </div>
-    </div>
-    <pre id="log" class="log"></pre>
-  </section>
+    <aside class="workbench" id="workbench">
+      <section class="log-panel">
+        <div class="log-head">
+          <strong id="logTitle">Лог</strong>
+          <div class="log-actions">
+            <span class="muted" id="logStatus">нет задачи</span>
+            <button type="button" class="danger compact" id="btnJobCancel" hidden>Остановить</button>
+            <button type="button" class="danger compact" id="btnJobForceCancel" hidden>Остановить сейчас</button>
+            <button type="button" class="compact" id="btnJobResume" hidden>Продолжить с последней точки</button>
+          </div>
+        </div>
+        <pre id="log" class="log"></pre>
+      </section>
+      <section class="preview-panel">
+        <h2>Превью</h2>
+        <p class="lede">Черновики, 1080p и хайлайт — как только файлы появятся.</p>
+        <div id="previewGrid" class="preview-grid"></div>
+        <p class="hint" id="previewEmpty">После сборки здесь появятся ролики.</p>
+      </section>
+    </aside>
+  </div>
 
   <dialog id="cropDlg">
     <form method="dialog" class="modal crop-modal">
@@ -206,6 +215,6 @@
     </form>
   </dialog>
 
-  <script src="/static/app.js?v=20260827-auto-duration"></script>
+  <script src="/static/app.js?v=20260828-draft-preview"></script>
 </body>
 </html>

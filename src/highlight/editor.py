@@ -11,12 +11,15 @@ from highlight.config import (
     AUDIO_XFADE,
     BRIDGE_SEC,
     CUT_SEEK_STAMP,
+    END_FADE_SEC,
     INTRO_HIT_FALLBACK,
     INTRO_HUSH_SEC,
     INTRO_RUMBLE_SEC,
     INTRO_SOUND,
     INTRO_ZOOM,
-    END_FADE_SEC,
+    SKIP_AFADE_SEC,
+    SKIP_DIP_SEC,
+    SKIP_DIP_WASH,
     SNAP_HEAD_FRAMES,
     SNAP_HEAD_SCALE,
     SNAP_TAIL_SEC,
@@ -294,6 +297,8 @@ def assemble(
         skip_fade_in=skip_fade_in,
         on_progress=on_progress,
         canvas=canvas,
+        highlight_clips=hl,
+        bridge_at=bridge_at if bridge_mp4 else None,
     )
     concat_list = work / "concat.txt"
     lines = [f"file '{p.resolve().as_posix()}'" for p in faded]
@@ -401,6 +406,19 @@ def pick_thumb_from_clips(
     return src, local
 
 
+def clip_join_style(
+    clip: HighlightClip, next_clip: HighlightClip | None = None
+) -> str:
+    """How to treat the video head/tail: hook copy, skip dip, or scale-in snap."""
+    if clip.kind == "hook":
+        return "hook"
+    join = (clip.edge_debug or {}).get("join")
+    nxt = (next_clip.edge_debug or {}).get("join") if next_clip is not None else None
+    if join == "skip" or nxt == "skip":
+        return "skip"
+    return "snap"
+
+
 def _style_clips(
     ffmpeg: str,
     paths: list[Path],
@@ -414,13 +432,31 @@ def _style_clips(
     out: list[Path] = []
     for i, src in enumerate(paths):
         dest = dest_dir / f"c_{i:03d}.mp4"
-        kind = clips[i].kind if i < len(clips) else "story"
+        clip = clips[i] if i < len(clips) else None
+        kind = clip.kind if clip is not None else "story"
+        nxt = clips[i + 1] if clip is not None and i + 1 < len(clips) else None
+        style = clip_join_style(clip, nxt) if clip is not None else "snap"
         if on_progress:
             on_progress(f"стиль {i + 1}/{len(paths)} {kind}")
-        if kind == "hook":
+        if style == "hook":
             out.append(src)
             continue
-        _snap_edges(ffmpeg, src, dest, head=True, canvas=canvas)
+        if style == "skip":
+            head_dip = bool(clip and (clip.edge_debug or {}).get("join") == "skip")
+            tail_dip = bool(nxt and (nxt.edge_debug or {}).get("join") == "skip")
+            if SKIP_DIP_WASH:
+                _snap_edges(ffmpeg, src, dest, head=False, canvas=canvas)
+            else:
+                _skip_dip_edges(
+                    ffmpeg,
+                    src,
+                    dest,
+                    head_dip=head_dip,
+                    tail_dip=tail_dip,
+                    canvas=canvas,
+                )
+        else:
+            _snap_edges(ffmpeg, src, dest, head=True, canvas=canvas)
         if dest.exists() and dest.stat().st_size > 1000:
             out.append(dest)
             continue
@@ -501,6 +537,76 @@ def _snap_edges(
             return
         if dest.exists():
             dest.unlink()
+
+
+def _skip_dip_edges(
+    ffmpeg: str,
+    src: Path,
+    dest: Path,
+    *,
+    head_dip: bool,
+    tail_dip: bool,
+    canvas: tuple[int, int] = (1920, 1080),
+) -> None:
+    """Time-skip seam: fade through black, no SNAP_HEAD scale-in."""
+    try:
+        dur = _probe_duration(src)
+    except Exception:
+        dur = 1.0
+    if dur < 0.45:
+        if dest.exists():
+            dest.unlink()
+        return
+    w, h = canvas
+    vf = vf_fit(w, h)
+    dip = min(SKIP_DIP_SEC, max(0.08, dur / 3.0))
+    if head_dip:
+        vf += f",fade=t=in:st=0:d={dip:.3f}:color=black"
+    if tail_dip:
+        st = max(0.0, dur - dip)
+        vf += f",fade=t=out:st={st:.3f}:d={dip:.3f}:color=black"
+    if dest.exists():
+        dest.unlink()
+    proc = run_cmd(
+        [
+            ffmpeg,
+            "-y",
+            "-loglevel",
+            "error",
+            "-i",
+            str(src),
+            "-vf",
+            vf,
+            "-af",
+            "anull",
+            *ffmpeg_vencode(),
+            "-shortest",
+            str(dest),
+        ],
+        capture=True,
+        check=False,
+    )
+    if proc.returncode == 0 and dest.exists() and dest.stat().st_size > 1000:
+        return
+    if dest.exists():
+        dest.unlink()
+    run_cmd(
+        [
+            ffmpeg,
+            "-y",
+            "-loglevel",
+            "error",
+            "-i",
+            str(src),
+            "-vf",
+            vf,
+            *ffmpeg_vencode(),
+            "-shortest",
+            str(dest),
+        ],
+        capture=True,
+        check=False,
+    )
 
 
 def _bridge_insert_index(clips: list[HighlightClip]) -> int | None:
@@ -770,6 +876,53 @@ def _cut_normalize(
     )
 
 
+def _clip_for_part(
+    part_i: int,
+    clips: list[HighlightClip],
+    *,
+    bridge_at: int | None,
+    n_parts: int,
+) -> HighlightClip | None:
+    """Map concat part index (intro=0, then body, optional credits) to a highlight clip."""
+    if part_i <= 0:
+        return None
+    body_i = part_i - 1
+    if bridge_at is not None:
+        if body_i == bridge_at:
+            return None
+        if body_i > bridge_at:
+            body_i -= 1
+    if 0 <= body_i < len(clips):
+        return clips[body_i]
+    return None
+
+
+def _fade_durs_for_clip(
+    clip: HighlightClip | None,
+    next_clip: HighlightClip | None,
+    *,
+    skip_in: bool,
+) -> tuple[float, float]:
+    click = 0.04
+    if skip_in or clip is None:
+        fade_in = 0.0
+    elif clip.kind == "hook":
+        fade_in = 0.0
+    else:
+        fade_in = float((clip.edge_debug or {}).get("fade_in") or click)
+        if (clip.edge_debug or {}).get("join") == "skip":
+            fade_in = min(fade_in, SKIP_AFADE_SEC)
+    if clip is None:
+        fade_out = 0.02 if skip_in else AUDIO_XFADE
+    elif clip.kind == "hook":
+        fade_out = AUDIO_XFADE
+    else:
+        fade_out = float((clip.edge_debug or {}).get("fade_out") or click)
+        if next_clip is not None and (next_clip.edge_debug or {}).get("join") == "skip":
+            fade_out = min(max(fade_out, click), SKIP_AFADE_SEC)
+    return fade_in, fade_out
+
+
 def _apply_audio_edges(
     ffmpeg: str,
     parts: list[Path],
@@ -778,12 +931,14 @@ def _apply_audio_edges(
     skip_fade_in: set[int] | None = None,
     on_progress: ProgressCb = None,
     canvas: tuple[int, int] = (1920, 1080),
+    highlight_clips: list[HighlightClip] | None = None,
+    bridge_at: int | None = None,
 ) -> list[Path]:
-    """Hard cut video, short audio fade to avoid clicks. Last clip fades to black."""
+    """Hard cut video; audio fade from clip edges (1s silence / mid-gap / skip)."""
     dest_dir.mkdir(parents=True, exist_ok=True)
-    fade = AUDIO_XFADE
     skip_in = skip_fade_in or set()
     last_i = len(parts) - 1
+    hl = highlight_clips or []
     out_paths: list[Path] = []
     cw, ch = canvas
     for i, src in enumerate(parts):
@@ -791,26 +946,29 @@ def _apply_audio_edges(
             on_progress(f"fade {i + 1}/{len(parts)}")
         dest = dest_dir / f"p_{i:03d}.mp4"
         dur = _probe_duration(src)
+        clip = _clip_for_part(i, hl, bridge_at=bridge_at, n_parts=len(parts))
+        nxt = _clip_for_part(i + 1, hl, bridge_at=bridge_at, n_parts=len(parts))
+        fade_in, fade_out = _fade_durs_for_clip(
+            clip, nxt, skip_in=(i in skip_in)
+        )
+        fade_in = min(fade_in, max(0.0, dur / 3.0))
+        fade_out = min(fade_out, max(0.02, dur / 3.0))
         vf = vf_fit(cw, ch)
+        af_parts: list[str] = []
         if i == last_i and dur > 0.4:
             fade_d = min(float(END_FADE_SEC), max(0.5, dur - 0.2))
             fade_st = max(0.0, dur - fade_d)
             vf += f",fade=t=out:st={fade_st:.3f}:d={fade_d:.3f}"
-            if i in skip_in:
-                af = f"afade=t=out:st={fade_st:.3f}:d={fade_d:.3f}"
-            else:
-                af = (
-                    f"afade=t=in:st=0:d={fade},"
-                    f"afade=t=out:st={fade_st:.3f}:d={fade_d:.3f}"
-                )
-        elif i in skip_in:
-            # Intro: no fade-in (keeps the rumble); tiny click fade at the very end.
-            click = 0.02
-            fade_out_st = max(0.02, dur - click)
-            af = f"afade=t=out:st={fade_out_st:.3f}:d={click}"
+            if fade_in > 0.01:
+                af_parts.append(f"afade=t=in:st=0:d={fade_in:.3f}")
+            af_parts.append(f"afade=t=out:st={fade_st:.3f}:d={fade_d:.3f}")
         else:
-            fade_out_st = max(0.02, dur - fade)
-            af = f"afade=t=in:st=0:d={fade},afade=t=out:st={fade_out_st:.3f}:d={fade}"
+            if fade_in > 0.01:
+                af_parts.append(f"afade=t=in:st=0:d={fade_in:.3f}")
+            click = fade_out if fade_out > 0.01 else 0.02
+            fade_out_st = max(0.02, dur - click)
+            af_parts.append(f"afade=t=out:st={fade_out_st:.3f}:d={click:.3f}")
+        af = ",".join(af_parts) if af_parts else "anull"
         run_cmd(
             [
                 ffmpeg,

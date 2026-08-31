@@ -27,34 +27,20 @@ from highlight.config import (
 # auto-dubs only into English; the rest still helps search via translated metadata.
 AUTO_DUB_LOCALES: tuple[tuple[str, str], ...] = (
     ("en", "English"),
-    ("ar", "Arabic"),
-    ("bn", "Bengali"),
-    ("zh-Hans", "Chinese (Simplified)"),
-    ("zh-Hant", "Chinese (Traditional)"),
-    ("nl", "Dutch"),
-    ("fa", "Persian"),
-    ("fr", "French"),
-    ("de", "German"),
-    ("he", "Hebrew"),
+    ("es", "Spanish"),
     ("hi", "Hindi"),
+    ("pt", "Portuguese"),
+    ("ar", "Arabic"),
     ("id", "Indonesian"),
-    ("it", "Italian"),
     ("ja", "Japanese"),
     ("ko", "Korean"),
-    ("ml", "Malayalam"),
-    ("pl", "Polish"),
-    ("pt", "Portuguese"),
-    ("pa", "Punjabi"),
-    ("ro", "Romanian"),
-    ("es", "Spanish"),
-    ("sw", "Swahili"),
-    ("ta", "Tamil"),
-    ("te", "Telugu"),
-    ("th", "Thai"),
+    ("de", "German"),
+    ("fr", "French"),
     ("tr", "Turkish"),
-    ("uk", "Ukrainian"),
-    ("ur", "Urdu"),
     ("vi", "Vietnamese"),
+    ("zh-Hans", "Chinese (Simplified)"),
+    ("uk", "Ukrainian"),
+    ("pl", "Polish"),
 )
 
 YT_SCOPES = ("https://www.googleapis.com/auth/youtube.force-ssl",)
@@ -496,7 +482,7 @@ def localize_video_from_title_file(
     out_json: Path | None = None,
     on_progress: ProgressCb = None,
 ) -> dict[str, dict[str, str]]:
-    from highlight.config import stream_dir_from_title, youtube_tags_info
+    from highlight.config import resolve_upload_category, resolve_upload_tags, stream_dir_from_title, youtube_tags_info
 
     title, prose, chapters, stream = split_title_file(title_file)
     _, description = parse_title_file(title_file)
@@ -528,16 +514,18 @@ def localize_video_from_title_file(
     if tags is not None:
         tag_list = list(tags)
     else:
+        tag_list = resolve_upload_tags(title_file, work=work)
         info = youtube_tags_info(work)
-        tag_list = list(info["tags"])
         if on_progress:
             on_progress(f"теги: {info['hint']}")
+    category_id = resolve_upload_category(title_file, work=work)
     push_localizations(
         video_id,
         locs,
         title=title,
         description=description,
         tags=tag_list,
+        category_id=category_id,
         force_login=force_login,
         on_progress=on_progress,
     )
@@ -569,6 +557,7 @@ def push_localizations(
     title: str | None = None,
     description: str | None = None,
     tags: list[str] | None = None,
+    category_id: str | None = None,
     default_language: str = "ru",
     force_login: bool = False,
     on_progress: ProgressCb = None,
@@ -610,6 +599,8 @@ def push_localizations(
         snippet["tags"] = fitted
         if on_progress:
             on_progress(f"теги: {len(fitted)} шт.")
+    if category_id and str(category_id).strip().isdigit():
+        snippet["categoryId"] = str(category_id).strip()
     if not snippet.get("title"):
         raise RuntimeError("У видео пустой snippet.title")
     if "categoryId" not in snippet:

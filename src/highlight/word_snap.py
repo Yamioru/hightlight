@@ -67,6 +67,8 @@ def _snap_one(
     **kw,
 ) -> None:
     win = WORD_EDGE_WINDOW
+    if clip.edge_debug.get("topic_trim"):
+        win = max(win, 2.4)
     word_start = None
     punch = find_hook_punchline(clip, utterances) if clip.kind == "hook" else None
     prev = (

@@ -205,9 +205,9 @@ def translate_cmd(
         if not yt_tags.is_file():
             console.print(f"[red]Нет файла тегов: {yt_tags}[/]")
             raise typer.Exit(1)
-        from highlight.config import load_youtube_tags
+        from highlight.config import resolve_upload_tags
 
-        tags = load_youtube_tags(explicit=yt_tags)
+        tags = resolve_upload_tags(src, explicit=yt_tags)
 
     console.print(
         "[dim]Заливаю RU описание + теги + переводы"

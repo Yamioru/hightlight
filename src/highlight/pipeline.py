@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import json
 from dataclasses import asdict
 from pathlib import Path
 
@@ -46,6 +47,13 @@ from highlight.snap import (
     snap_hooks,
 )
 from highlight.srtutil import write_highlight_srt
+from highlight.speech_trim import (
+    clamp_fades_to_speech,
+    fragments_for_work,
+    paint_edge_fades,
+    split_clips_on_local_speech,
+    trim_highlight_clips,
+)
 from highlight.transcript import (
     assign_streamer_roles,
     cues_from_captions,
@@ -66,6 +74,7 @@ from highlight.topics import (
     load_skip_topics,
 )
 from highlight.youtube import (
+    complete_stream_meta,
     download_audio,
     download_captions,
     extract_meta,
@@ -117,6 +126,15 @@ def run_pipeline(
         meta, info = extract_meta(url)
     work = output_root / meta.id
     work.mkdir(parents=True, exist_ok=True)
+    cached_meta: dict = {}
+    if (work / "meta.json").is_file():
+        try:
+            raw = json.loads((work / "meta.json").read_text(encoding="utf-8"))
+            if isinstance(raw, dict):
+                cached_meta = raw
+        except Exception:
+            cached_meta = {}
+    complete_stream_meta(meta, info, cached=cached_meta)
     write_json(work / "meta.json", asdict(meta))
     console.print(f"[green]{meta.title}[/]  ({meta.duration / 3600:.1f} ч)  id={meta.id}")
 
@@ -299,6 +317,23 @@ def run_pipeline(
                     f"потом --keep-plan -q {quality}."
                 )
             highlight = cached_plan
+            fragments = fragments_for_work(work, utterances)
+            n_keep = len(highlight.clips)
+            highlight.clips = paint_edge_fades(highlight.clips, fragments)
+            highlight.clips = split_clips_on_local_speech(
+                highlight.clips,
+                audio_wav if audio_wav.exists() else None,
+                fragments,
+                model_size=whisper_model,
+                device=device,
+                compute_type=ASR_COMPUTE_TYPE,
+                on_progress=lambda msg: console.print(f"  {msg}"),
+            )
+            highlight.clips = clamp_fades_to_speech(highlight.clips)
+            if len(highlight.clips) != n_keep:
+                console.print(
+                    f"паузы без речи: {n_keep} → {len(highlight.clips)} клипов"
+                )
         else:
             reserved = sum(g.duration for g in greetings) + (
                 farewell.duration if farewell else 0.0
@@ -401,6 +436,12 @@ def run_pipeline(
                 audio_wav if audio_wav.exists() else None,
                 on_progress=lambda msg: console.print(f"  {msg}"),
             )
+            fragments = fragments_for_work(work, utterances)
+            highlight.clips = trim_highlight_clips(
+                highlight.clips,
+                fragments,
+                on_progress=lambda msg: console.print(f"  {msg}"),
+            )
             highlight.clips = refine_clips_with_words(
                 highlight.clips,
                 utterances,
@@ -410,6 +451,22 @@ def run_pipeline(
                 compute_type=ASR_COMPUTE_TYPE,
                 on_progress=lambda msg: console.print(f"  {msg}"),
             )
+            highlight.clips = clamp_fades_to_speech(highlight.clips)
+            n_pieces = len(highlight.clips)
+            highlight.clips = split_clips_on_local_speech(
+                highlight.clips,
+                audio_wav if audio_wav.exists() else None,
+                fragments,
+                model_size=whisper_model,
+                device=device,
+                compute_type=ASR_COMPUTE_TYPE,
+                on_progress=lambda msg: console.print(f"  {msg}"),
+            )
+            highlight.clips = clamp_fades_to_speech(highlight.clips)
+            if len(highlight.clips) != n_pieces:
+                console.print(
+                    f"паузы без речи: {n_pieces} → {len(highlight.clips)} клипов"
+                )
             n_hooks = sum(1 for c in highlight.clips if c.kind == "hook")
             highlight.clips = drop_empty_hooks(highlight.clips, utterances)
             dropped_dead = n_hooks - sum(1 for c in highlight.clips if c.kind == "hook")

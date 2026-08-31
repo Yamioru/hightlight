@@ -53,8 +53,8 @@ HOOK_ONSET_LOOKBACK = 0.9
 HOOK_SYLLABLE_BLEED = 0.12
 CUT_SEEK_STAMP = "abs_ss_transcode_v1"
 MIN_DURATION_MIN = 20
-PREFERRED_DURATION_MIN = 25
-MAX_DURATION_MIN = 30
+PREFERRED_DURATION_MIN = 29
+MAX_DURATION_MIN = 32
 STORY_CLIP_MAX_SEC = 330.0
 STORY_EXTEND_SEC = 75.0
 STORY_FILL_MIN_SEC = 18.0
@@ -71,8 +71,16 @@ VAD_EDGE_PAD = 2.5
 VAD_TAIL_LOOKAHEAD = 2.5
 VAD_WORD_LOOKBACK = 1.2
 SPEECH_END_PAD = 0.55
-TAIL_SILENCE_PAD = 7.0
+TAIL_SILENCE_PAD = 3.5
 TAIL_SILENCE_GAP = 0.8
+MAX_INTERNAL_SILENCE_SEC = 3.5
+SPLIT_KEEP_PAUSE_SEC = 0.8
+EDGE_SILENCE_SEC = 1.0
+EDGE_FADE_SEC = 0.6
+EDGE_FADE_LOOSE_SEC = 0.15
+SKIP_DIP_SEC = 0.3
+SKIP_AFADE_SEC = 0.5
+SKIP_DIP_WASH = False  # True = audio wash only, no black dip on join=skip
 NEXT_UTTERANCE_GUARD = 0.15
 NEXT_UTTERANCE_MIN = 0.04
 HOOK_TARGET_SEC = 15.0
@@ -92,6 +100,8 @@ SHORT_TOP_MAX_RATIO = 0.45
 SHORT_HASHTAGS = "#Shorts #dota2 #highlights #twitch"
 SHORT_SKIP_START_SEC = 10 * 60
 SHORT_CTA_DEFAULT = "ТУТ ВСЁ ПОШЛО НЕ ПО ПЛАНУ"
+SHORT_CTA_MAX_CHARS = 36
+SHORT_CTA_MAX_WORDS = 7
 SHORT_CTA_BAR_ALPHA = 168
 WEBCAM_MIN_W_RATIO = 0.22
 WEBCAM_MIN_H_RATIO = 0.32
@@ -639,6 +649,8 @@ DEFAULT_YT_TAGS: tuple[str, ...] = (
     "мета 7.38",
 )
 YT_TAGS_MAX_CHARS = 500
+YT_TOPIC_TAGS_MAX_CHARS = 100
+DEFAULT_YT_CATEGORY_ID = "20"
 YT_TAGS_FILE = "youtube_tags.txt"
 YT_TAGS_EXAMPLE = "youtube_tags.example.txt"
 _YT_TAGS_SOURCE_HINT = {
@@ -682,11 +694,13 @@ def youtube_tags_char_count(tags: list[str] | tuple[str, ...]) -> int:
 
 
 def stream_dir_from_title(title_file: Path) -> Path | None:
-    """`output/<stream_id>` for highlight/title.txt or highlight/short/title.txt."""
+    """`output/<stream_id>` for highlight/title.txt or a short's title.txt."""
     src = Path(title_file).expanduser().resolve()
     parent = src.parent
     if parent.name == "short":
         parent = parent.parent
+    elif parent.parent.name in {"shorts", "shorts_draft"} and parent.name.isdigit():
+        parent = parent.parent.parent
     if parent.name == "highlight" or (parent / "highlight.json").is_file():
         return parent.parent
     return None
@@ -789,6 +803,96 @@ def fit_youtube_tags(tags: list[str] | tuple[str, ...], *, limit: int = YT_TAGS_
             return cleaned
         cleaned.pop()
     return cleaned
+
+
+def load_stream_meta_json(work: Path | None) -> dict:
+    if work is None:
+        return {}
+    path = Path(work) / "meta.json"
+    if not path.is_file():
+        return {}
+    try:
+        raw = json.loads(path.read_text(encoding="utf-8"))
+    except Exception:
+        return {}
+    return raw if isinstance(raw, dict) else {}
+
+
+def game_tags_from_meta(meta: dict | None) -> list[str]:
+    if not meta:
+        return []
+    out: list[str] = []
+    for key in ("game", "game_en"):
+        val = " ".join(str(meta.get(key) or "").split()).strip()
+        if val:
+            out.append(val)
+    return out
+
+
+def topic_tags_from_title_file(title_file: Path | None) -> list[str]:
+    if title_file is None:
+        return []
+    folder = Path(title_file).expanduser().resolve().parent
+    for name in ("short.json", "highlight.json"):
+        path = folder / name
+        if not path.is_file():
+            continue
+        try:
+            raw = json.loads(path.read_text(encoding="utf-8"))
+        except Exception:
+            continue
+        if isinstance(raw, dict):
+            return [str(x) for x in (raw.get("tags") or []) if str(x).strip()]
+    return []
+
+
+def compose_youtube_tags(
+    *,
+    game: list[str] | tuple[str, ...] | None = None,
+    topic: list[str] | tuple[str, ...] | None = None,
+    standard: list[str] | tuple[str, ...] | None = None,
+    topic_limit: int = YT_TOPIC_TAGS_MAX_CHARS,
+    limit: int = YT_TAGS_MAX_CHARS,
+) -> list[str]:
+    """Game + topical extras (≤100 chars) first, then the channel's standard tags."""
+    topic_fitted = fit_youtube_tags(topic or [], limit=topic_limit)
+    return fit_youtube_tags(
+        [*(game or []), *topic_fitted, *(standard or [])],
+        limit=limit,
+    )
+
+
+def resolve_upload_tags(
+    title_file: Path | None = None,
+    *,
+    work: Path | None = None,
+    standard: list[str] | None = None,
+    explicit: Path | None = None,
+) -> list[str]:
+    resolved = Path(work) if work is not None else None
+    if resolved is None and title_file is not None:
+        resolved = stream_dir_from_title(title_file)
+    if standard is None:
+        standard = load_youtube_tags(
+            resolved, title_file=title_file, explicit=explicit
+        )
+    return compose_youtube_tags(
+        game=game_tags_from_meta(load_stream_meta_json(resolved)),
+        topic=topic_tags_from_title_file(title_file),
+        standard=standard,
+    )
+
+
+def resolve_upload_category(
+    title_file: Path | None = None,
+    *,
+    work: Path | None = None,
+) -> str:
+    resolved = Path(work) if work is not None else None
+    if resolved is None and title_file is not None:
+        resolved = stream_dir_from_title(title_file)
+    cid = str(load_stream_meta_json(resolved).get("category_id") or "").strip()
+    return cid if cid.isdigit() else DEFAULT_YT_CATEGORY_ID
 
 
 def format_ts(seconds: float) -> str:

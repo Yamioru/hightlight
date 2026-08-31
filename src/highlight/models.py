@@ -49,6 +49,10 @@ class VideoMeta:
     url: str
     uploader: str = ""
     webpage_url: str = ""
+    category_id: str = "20"
+    category_name: str = "Gaming"
+    game: str = ""
+    game_en: str = ""
 
 
 @dataclass
@@ -120,6 +124,7 @@ class ShortPlan:
     include_hooks: bool = True
     rank: int = 1
     game_crop_norm: list[float] = field(default_factory=list)
+    tags: list[str] = field(default_factory=list)
 
     def to_dict(self) -> dict[str, Any]:
         return asdict(self)
@@ -155,4 +160,5 @@ class ShortPlan:
             game_crop_norm=[
                 float(x) for x in (raw.get("game_crop_norm") or [])[:4]
             ],
+            tags=[str(x) for x in (raw.get("tags") or []) if str(x).strip()],
         )

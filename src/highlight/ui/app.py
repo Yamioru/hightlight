@@ -30,6 +30,7 @@ from highlight.ui.jobs import (
     run_covers,
     run_package,
     run_short,
+    run_short_draft,
     run_shortlist,
     run_upload,
     run_upload_bundle,
@@ -71,6 +72,11 @@ class ShortBody(BaseModel):
     no_cover: bool = False
     highlight_id: str | None = None
     selected_ranks: list[int] = Field(default_factory=list)
+    video_encoder: Literal["gpu", "cpu", "auto"] = "gpu"
+
+
+class ShortDraftBody(BaseModel):
+    stream_id: str
     video_encoder: Literal["gpu", "cpu", "auto"] = "gpu"
 
 
@@ -491,6 +497,20 @@ def create_app(output: Path | None = None) -> FastAPI:
             ),
         )
 
+    @app.post("/api/jobs/short-draft")
+    def api_short_draft(body: ShortDraftBody) -> dict[str, Any]:
+        _project(body.stream_id)
+        return _submit(
+            "short_draft",
+            f"черновики шортсов {body.stream_id}",
+            run_short_draft(
+                output_root=_root(),
+                stream_id=body.stream_id,
+                video_encoder=parse_video_encoder(body.video_encoder),
+            ),
+            params={"stream_id": body.stream_id},
+        )
+
     @app.post("/api/jobs/shortlist")
     def api_shortlist(body: ShortlistBody) -> dict[str, Any]:
         stream_id = body.stream_id.strip()
@@ -506,6 +526,7 @@ def create_app(output: Path | None = None) -> FastAPI:
                 url=url,
                 fresh=body.fresh,
             ),
+            params={"stream_id": stream_id, "url": url},
         )
 
     @app.post("/api/jobs/covers")

@@ -20,13 +20,17 @@ from highlight.config import (
     SHORT_COUNT_MAX,
     SHORT_COUNT_MIN,
     SHORT_COUNT_PREF,
+    SHORT_CTA_MAX_CHARS,
+    SHORT_CTA_MAX_WORDS,
     SHORT_HASHTAGS,
     SHORT_MAX_SEC,
     SHORT_MIN_STORY_SEC,
     SHORT_SKIP_START_SEC,
+    YT_TOPIC_TAGS_MAX_CHARS,
     apply_short_highlight_link,
     WINDOW_OVERLAP,
     WINDOW_SEC,
+    fit_youtube_tags,
     format_ts_short,
     gemini_api_key,
     gemini_models,
@@ -47,6 +51,56 @@ from highlight.topics import skip_prompt_block, utterance_hits_topic
 
 def _esc(text: str) -> str:
     return text.replace("{", "{{").replace("}", "}}")
+
+
+def _topic_tags(raw: object) -> list[str]:
+    if not isinstance(raw, list):
+        return []
+    tags = [str(x) for x in raw if str(x).strip()]
+    return fit_youtube_tags(tags, limit=YT_TOPIC_TAGS_MAX_CHARS)
+
+
+GAME_DETECT_PROMPT = """Определи, в какую видеоигру играет стример на этом ролике.
+
+Название: {title}
+Категория YouTube: {category}
+Теги источника: {tags}
+Описание:
+{description}
+
+Верни JSON:
+{{"game":"официальное или общепринятое имя","game_en":"English official name"}}
+
+Если Just Chatting / IRL / подкаст / нет игры — оба поля пустые строки.
+Не выдумывай. Если в названии в [] или | указана игра — бери её.
+Пиши конкретное имя (Dota 2, Disco Elysium, The Life and Suffering of Prince Jerian), не жанр.
+"""
+
+
+def detect_stream_game(
+    *,
+    title: str,
+    tags: list[str] | tuple[str, ...] | None = None,
+    description: str = "",
+    category_name: str = "",
+) -> tuple[str, str]:
+    """Official game name (RU/common, English) or empty strings."""
+    data = _gemini_json(
+        GAME_DETECT_PROMPT.format(
+            title=_esc(title or ""),
+            category=_esc(category_name or ""),
+            tags=_esc(", ".join(str(x) for x in (tags or [])[:24])),
+            description=_esc((description or "")[:1500]),
+        ),
+        temperature=0.1,
+    )
+    game = " ".join(str(data.get("game") or "").split()).strip()
+    game_en = " ".join(str(data.get("game_en") or "").split()).strip()
+    if game.casefold() in {"just chatting", "irl", "none", "n/a", "-"}:
+        game = ""
+    if game_en.casefold() in {"just chatting", "irl", "none", "n/a", "-"}:
+        game_en = ""
+    return game, game_en
 
 MAP_PROMPT = """Ты редактор хайлайтов русскоязычных стримов (андерграунд / антихайп / ирония).
 
@@ -184,7 +238,8 @@ Story-клипы хайлайта и их реплики:
       "title": "заголовок ≤ 100 символов, не копия title хайлайта",
       "cover_lines": ["2–5 слов", "ещё 2–5 слов"],
       "description": "2–4 коротких предложения без таймкодов, без глав и без URL (ссылку на хайлайт подставит монтаж). В конце хештеги, обязательно #Shorts",
-      "cta": "крючок НА ЭКРАН: 3–10 слов — интригующее предисловие, вопрос или обещание конкретного поворота ИМЕННО ЭТОГО момента. Не раскрывай панчлайн. Никаких обращённых к зрителю призывов: заходи, приходи, смотри, досмотри, переходи, подпишись, жми. Не приглашай на стрим или канал. Без рекламы, ссылок и эмодзи. Не копируй title",
+      "tags": ["тема этого шортса"],
+      "cta": "крючок НА ЭКРАН: интригующее предисловие, вопрос или обещание конкретного поворота ИМЕННО ЭТОГО момента. 4–7 слов, до 36 символов с пробелами — сжатая версия того же крючка, не пустой кликбейт. Не раскрывай панчлайн. Никаких обращённых к зрителю призывов: заходи, приходи, смотри, досмотри, переходи, подпишись, жми. Не приглашай на стрим или канал. Без рекламы, ссылок и эмодзи. Не копируй title",
       "cta_place": "seam",
       "start_id": 120,
       "end_id": 135,
@@ -193,8 +248,10 @@ Story-клипы хайлайта и их реплики:
   ]
 }}
 cta_place: seam — полоска ровно на стыке вебки и игры.
-cta должен создавать любопытство к ближайшим секундам: «ОН ДУМАЛ, ЭТО ОБЫЧНЫЙ ВЫБОР», «ОДНА ФРАЗА ВСЁ ИЗМЕНИЛА», «ПОЧЕМУ ИГРА ЭТО ПОЗВОЛИЛА?». Он описывает завязку момента, а не рекламирует другие видео.
+cta_place: seam — полоска ровно на стыке вебки и игры.
+cta — это завязка ближайших секунд, как раньше: конкретный факт, странная деталь или вопрос по ЭТОМУ куску. Сожми мысль, не подменяй её шаблоном. Хорошо: «ОН ДУМАЛ, ЭТО ОБЫЧНЫЙ ВЫБОР», «ОДНА ФРАЗА ВСЁ ИЗМЕНИЛА», «ПОЧЕМУ ИГРА ЭТО ПОЗВОЛИЛА?», «ЧТО С МОЗГОМ ПРИ ПЕРЕГРУЗКЕ». Плохо: «ПОЧЕМУ ОН ЭТО СДЕЛАЛ?», «ЭТО БЫЛА НЕ ОШИБКА», «ВЫ НЕ ПОВЕРИТЕ», «СМОТРИ ДО КОНЦА». Не рекламируй канал и другие видео.
 rank: 1 = лучший, дальше по убыванию силы.
+tags — поисковые темы ИМЕННО этого шортса (игра, сюжет кадра, персонажи), не хайп и не бренд канала.
 """
 
 SHORT_CANDIDATES_PROMPT = """Ты выбираешь TOP-10 моментов для будущих YouTube Shorts.
@@ -219,7 +276,8 @@ Title хайлайта: {hl_title}
       "title": "что произойдёт в шортсе, ≤100 символов",
       "cover_lines": ["2–5 слов", "ещё 2–5 слов"],
       "description": "2–4 предложения, в конце #Shorts",
-      "cta": "3–10 слов: интригующее предисловие или вопрос по содержанию этого момента, без раскрытия панчлайна. Запрещены любые призывы зрителю («заходи», «приходи», «смотри», «переходи», «подпишись», «жми»), приглашение на стрим/канал, хайлайт и ссылки",
+      "tags": ["тема этого шортса"],
+      "cta": "интригующее предисловие или вопрос по содержанию ЭТОГО момента, 4–7 слов и до 36 символов: конкретная завязка, не универсальный кликбейт и не обрыв придаточного. Без панчлайна. Запрещены любые призывы зрителю («заходи», «приходи», «смотри», «переходи», «подпишись», «жми»), приглашение на стрим/канал, хайлайт и ссылки",
       "cta_place": "seam",
       "start_id": 120,
       "end_id": 135,
@@ -228,7 +286,27 @@ Title хайлайта: {hl_title}
   ]
 }}
 
-CTA должен заинтересовать тем, что произойдёт в самом шортсе, а не звать зрителя куда-либо. Хорошо: конкретная завязка, странный факт или вопрос. Плохо: «БОЛЬШЕ ИСТОРИЙ НА КАНАЛЕ», «СМОТРИ ДО КОНЦА», «ЗАХОДИ НА СТРИМЫ», «ПОДПИШИСЬ».
+CTA должен заинтересовать тем, что произойдёт в самом шортсе. Пиши как раньше — живая конкретная завязка момента — только короче, чтобы фраза целиком влезла на полоску (до 36 символов). Хорошо: «ОН ДУМАЛ, ЭТО ОБЫЧНЫЙ ВЫБОР», «ОДНА ФРАЗА ВСЁ ИЗМЕНИЛА», «ПОЧЕМУ ИГРА ЭТО ПОЗВОЛИЛА?». Плохо: пустой кликбейт «ПОЧЕМУ ОН ЭТО СДЕЛАЛ?», «ЭТО ИЗМЕНИТ ВСЁ», «ВЫ НЕ ПОВЕРИТЕ», призывы «БОЛЬШЕ ИСТОРИЙ НА КАНАЛЕ», «СМОТРИ ДО КОНЦА», «ЗАХОДИ НА СТРИМЫ», «ПОДПИШИСЬ».
+tags — поисковые темы ИМЕННО этого шортса, не хайп и не бренд канала.
+"""
+
+TOPIC_CUE_PROMPT = """Ты монтажёр хайлайта/шортса. Для каждого клипа даны мелкие куски речи (Whisper) по порядку и тема клипа.
+
+Выбери непрерывный диапазон cue id, который относится к ЭТОЙ теме.
+
+Правила:
+- С краёв сними приветствия, прощания и чужую следующую тему.
+- Середину не дырявь: first..last — сплошной кусок, без выкидывания серединных реплик.
+- Соседние куски (±1) нужны только как контекст края, не включай их в first/last, если они про другое.
+- Если вся тема в одном куске — first=last=этот id.
+- Если сомневаешься — почти весь диапазон, срежь только явно чужое по краям.
+
+Клипы:
+{body}
+
+Верни JSON:
+{{"clips":[{{"i":0,"first":2,"last":8}}]}}
+i — индекс клипа (0-based). first/last — id кусков внутри этого клипа.
 """
 
 REDUCE_MIX = """Ты монтируешь ОДИН хайлайт русскоязычного стрима.
@@ -243,7 +321,7 @@ REDUCE_MIX = """Ты монтируешь ОДИН хайлайт русскоя
 История = ОДИН сюжет, один clip start_id–end_id до конца мысли (чаще 1.5–5 мин, максимум ~6). Не склеивай разные темы в один clip, даже если они идут подряд. Не пиши несколько хуков через точку с запятой. Нельзя оборвать на «и короче я ему говорю».
 Вспышка = короткий законченный кусок (часто 8–40 сек), kind=funny|rage|clutch|drama.
 
-Сам выбери итоговую длину хайлайта от {min_min} до {max_min} минут по количеству действительно сильных моментов. Стремись примерно к {preferred_min} минутам, но если материала мало — честные 20–24 минуты лучше слабого добора; если сильного материала много, можно 26–30. Приветствие, прощание, хуки, заставка и переходы займут примерно {reserved_min:.1f} мин. Нужно НЕСКОЛЬКО отдельных историй (обычно 5–10), а не 2 длинных куска.
+Сам выбери итоговую длину хайлайта от {min_min} до {max_min} минут по количеству действительно сильных моментов. Стремись примерно к {preferred_min} минутам. Паузы без речи и чужие края потом срежутся, поэтому бери ближе к верхней границе, а не честные 20–24. Если сильного материала много — до {max_min}. Приветствие, прощание, хуки, заставка и переходы займут примерно {reserved_min:.1f} мин. Нужно НЕСКОЛЬКО отдельных историй (обычно 5–10), а не 2 длинных куска.
 
 Верни JSON:
 {{
@@ -251,8 +329,8 @@ REDUCE_MIX = """Ты монтируешь ОДИН хайлайт русскоя
   "title_alt": ["ещё суше", "второй вариант"],
   "cover_lines": ["2–5 слов", "ещё 2–5 слов"],
   "description": "ирония, БЕЗ таймкодов (их проставит монтаж)",
-  "tags": ["тег1", "тег2"],
-  "chosen_duration_min": 24,
+  "tags": ["тема1", "тема2"],
+  "chosen_duration_min": 29,
   "thumbnail_id": 15,
   "clips": [
     {{
@@ -267,6 +345,7 @@ REDUCE_MIX = """Ты монтируешь ОДИН хайлайт русскоя
 }}
 
 cover_lines — две короткие строки на превью, не весь title, без жёлтого кликбейта.
+tags — поисковые темы ЭТОГО хайлайта: игра, сюжет, персонажи, о чём говорят. Не хайп («ору», «вайб», «топ», «лучший»). Без бренда канала (Cake, Кекс, twitch, highlights). Несколько коротких тегов.
 thumbnail_id — id реплики с лицом/эмоцией из выбранных клипов.
 Клипы не пересекаются сильно. Не обрывай мысль.
 
@@ -279,7 +358,7 @@ thumbnail_id — id реплики с лицом/эмоцией из выбра�
 
 REDUCE_HYPE = """Ты монтируешь ВАЙРАЛЬНЫЙ хайлайт русскоязычного стрима (режим hype).
 
-Сам выбери итоговую длину хайлайта от {min_min} до {max_min} минут по плотности сильных моментов и стремись примерно к {preferred_min}. Приветствие, прощание, хуки, заставка и переходы займут примерно {reserved_min:.1f} мин. Если сильных моментов мало, выбирай 20–24 минуты и не заполняй длину проходными эпизодами.
+Сам выбери итоговую длину хайлайта от {min_min} до {max_min} минут по плотности сильных моментов и стремись примерно к {preferred_min}. Паузы и чужие края потом срежутся — лучше ближе к верхней границе, чем 20–24. Приветствие, прощание, хуки, заставка и переходы займут примерно {reserved_min:.1f} мин. Если сильных моментов мало, не заполняй длину проходными эпизодами.
 Приоритет: тильт, ржака, клатч, драма, панчлайн, спор с чатом. Разнообразие. Короткие куски ок, но каждая мысль ЗАКОНЧЕНА (целые start_id–end_id).
 
 Стример vs игра: только речь стримера.
@@ -290,8 +369,8 @@ REDUCE_HYPE = """Ты монтируешь ВАЙРАЛЬНЫЙ хайлайт �
   "title_alt": ["ещё жёстче", "второй вариант"],
   "cover_lines": ["2–5 СЛОВ", "2–5 СЛОВ"],
   "description": "хук, БЕЗ таймкодов (их проставит монтаж)",
-  "tags": ["тег1", "тег2"],
-  "chosen_duration_min": 24,
+  "tags": ["тема1", "тема2"],
+  "chosen_duration_min": 29,
   "thumbnail_id": 15,
   "clips": [
     {{
@@ -306,6 +385,7 @@ REDUCE_HYPE = """Ты монтируешь ВАЙРАЛЬНЫЙ хайлайт �
 }}
 
 cover_lines — две короткие ора-строки на превью, не весь title.
+tags — поисковые темы ЭТОГО хайлайта: игра, сюжет, персонажи, о чём говорят. Не хайп («ору», «вайб», «топ», «лучший»). Без бренда канала (Cake, Кекс, twitch, highlights). Несколько коротких тегов.
 thumbnail_id — id реплики с пиком эмоции из выбранных клипов.
 Клипы не пересекаются сильно. Не обрывай рассказ на полуслове.
 
@@ -323,7 +403,7 @@ REDUCE_STORIES = """Ты монтируешь РАЗГОВОРНЫЙ сборн�
 
 Одна история = ОДИН сюжет, один clip start_id–end_id до конца мысли/панчлайна (чаще 1.5–5 мин, максимум ~6). Не склеивай разные темы в один clip. Не пиши несколько хуков через точку с запятой. Нельзя нарезать рассказ на шутки. Нельзя оборвать на «и короче я ему говорю».
 
-Сам выбери итоговую длину хайлайта от {min_min} до {max_min} минут по числу интересных законченных историй и стремись примерно к {preferred_min}. Приветствие, прощание, хуки, заставка и переходы займут примерно {reserved_min:.1f} мин. Если хороших историй мало, выбирай 20–24 минуты и не добивай хронометраж проходными разговорами.
+Сам выбери итоговую длину хайлайта от {min_min} до {max_min} минут по числу интересных законченных историй и стремись примерно к {preferred_min}. Паузы и чужие края потом срежутся — лучше ближе к верхней границе, чем 20–24. Приветствие, прощание, хуки, заставка и переходы займут примерно {reserved_min:.1f} мин. Если хороших историй мало, не добивай хронометраж проходными разговорами.
 
 Верни JSON:
 {{
@@ -331,8 +411,8 @@ REDUCE_STORIES = """Ты монтируешь РАЗГОВОРНЫЙ сборн�
   "title_alt": ["вариант 2", "вариант 3"],
   "cover_lines": ["ИСТОРИИ СО СТРИМА", "тема в 2–5 слов"],
   "description": "о чём сборник, БЕЗ таймкодов (их проставит монтаж)",
-  "tags": ["тег1", "тег2"],
-  "chosen_duration_min": 24,
+  "tags": ["тема1", "тема2"],
+  "chosen_duration_min": 29,
   "thumbnail_id": 15,
   "clips": [
     {{
@@ -345,6 +425,8 @@ REDUCE_STORIES = """Ты монтируешь РАЗГОВОРНЫЙ сборн�
     }}
   ]
 }}
+
+tags — поисковые темы ЭТОГО хайлайта: игра, сюжет, персонажи, о чём говорят. Не хайп («ору», «вайб», «топ», «лучший»). Без бренда канала (Cake, Кекс, twitch, highlights). Несколько коротких тегов.
 
 Стрим: {source_title}
 Канал: {uploader}
@@ -683,6 +765,7 @@ def _fill_short_plan(
         cta_place=_short_cta_place(str(data.get("cta_place") or "")),
         include_hooks=include_hooks,
         rank=rank,
+        tags=_topic_tags(data.get("tags")),
     )
 
 
@@ -803,6 +886,74 @@ def _parent_story(
     return None
 
 
+def pick_topic_cue_spans(
+    windows: list[dict[str, Any]],
+) -> list[tuple[int, int] | None]:
+    """One Gemini call: which cue ids in each window match that clip's topic."""
+    n = len(windows)
+    if not n:
+        return []
+    chunks: list[str] = []
+    for i, win in enumerate(windows):
+        cues = win.get("cues") or []
+        lines = [f"## clip {i}  topic: {_esc(str(win.get('topic') or ''))}"]
+        if not cues:
+            lines.append("(нет кусков)")
+        else:
+            for row in cues:
+                cid = int(row.get("id") or 0)
+                text = _esc(str(row.get("text") or ""))
+                lines.append(
+                    f"  [{cid}] {float(row.get('start') or 0):.1f}-{float(row.get('end') or 0):.1f} {text}"
+                )
+        chunks.append("\n".join(lines))
+    data = _gemini_json(
+        TOPIC_CUE_PROMPT.format(body="\n\n".join(chunks)),
+        temperature=0.15,
+    )
+    rows = data.get("clips")
+    if not isinstance(rows, list):
+        rows = data.get("spans")
+    if not isinstance(rows, list):
+        rows = data.get("items")
+    if not isinstance(rows, list):
+        return [None] * n
+    by_i: dict[int, tuple[int, int] | None] = {}
+    ordered: list[tuple[int, int] | None] = []
+    for row in rows:
+        if not isinstance(row, dict):
+            ordered.append(None)
+            continue
+        first = row.get("first", row.get("start_id", row.get("first_id")))
+        last = row.get("last", row.get("end_id", row.get("last_id")))
+        span: tuple[int, int] | None = None
+        try:
+            if first is not None and last is not None:
+                a, b = int(first), int(last)
+                if b < a:
+                    a, b = b, a
+                span = (a, b)
+        except (TypeError, ValueError):
+            span = None
+        idx_raw = row.get("i", row.get("index"))
+        if idx_raw is not None:
+            try:
+                by_i[int(idx_raw)] = span
+            except (TypeError, ValueError):
+                ordered.append(span)
+        else:
+            ordered.append(span)
+    out: list[tuple[int, int] | None] = []
+    for i in range(n):
+        if i in by_i:
+            out.append(by_i[i])
+        elif i < len(ordered):
+            out.append(ordered[i])
+        else:
+            out.append(None)
+    return out
+
+
 def _fit_story_window(
     parent: HighlightClip,
     utterances: list[Utterance],
@@ -857,12 +1008,22 @@ def _fit_story_window(
     )
 
 
-def _short_cta(raw: str) -> str:
+def fit_short_cta(raw: str) -> str:
+    """Keep on-screen hook text short enough for the 9:16 seam bar."""
     text = re.sub(r"https?://\S+", "", raw or "", flags=re.I)
     text = re.sub(r"\s+", " ", text).strip(" ")
-    if len(text) > 72:
-        cut = text[:72]
+    words = [word for word in text.split() if word]
+    if len(words) > SHORT_CTA_MAX_WORDS:
+        text = " ".join(words[:SHORT_CTA_MAX_WORDS])
+    if len(text) > SHORT_CTA_MAX_CHARS:
+        cut = text[:SHORT_CTA_MAX_CHARS]
         text = cut.rsplit(" ", 1)[0] if " " in cut else cut
+        text = text.strip(" ,.—–-;:")
+    return text
+
+
+def _short_cta(raw: str) -> str:
+    text = fit_short_cta(raw)
     blob = text.casefold().replace("ё", "е")
     banned = (
         "на канале",
@@ -1240,7 +1401,7 @@ def reduce_highlight(
         title_alt=[str(x) for x in (data.get("title_alt") or [])][:4],
         cover_lines=cover_lines[:2],
         description=str(data.get("description") or "").strip(),
-        tags=[str(x) for x in (data.get("tags") or [])][:20],
+        tags=_topic_tags(data.get("tags")),
         thumbnail_start=float(thumb_t),
         clips=clips,
         source_title=source_title,

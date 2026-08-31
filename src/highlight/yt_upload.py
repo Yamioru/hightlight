@@ -7,7 +7,7 @@ from typing import Any, Callable
 from googleapiclient.errors import HttpError
 from googleapiclient.http import MediaFileUpload
 
-from highlight.config import fit_youtube_tags, load_youtube_tags
+from highlight.config import fit_youtube_tags, load_youtube_tags, resolve_upload_category, resolve_upload_tags
 from highlight.yt_localize import (
     parse_title_file,
     upload_thumbnail,
@@ -316,13 +316,15 @@ def upload_and_package(
     if not title_file.is_file():
         raise RuntimeError(f"Нет title.txt: {title_file}")
     title, description = parse_title_file(title_file)
-    tag_list = load_youtube_tags(title_file=title_file)
+    tag_list = resolve_upload_tags(title_file)
+    category_id = resolve_upload_category(title_file)
     vid = upload_mp4(
         media,
         title=title,
         description=description,
         privacy=privacy,
         tags=tag_list,
+        category_id=category_id,
         publish_at=publish_at,
         on_progress=on_progress,
     )

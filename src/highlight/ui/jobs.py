@@ -470,6 +470,29 @@ def run_short(
     return _run
 
 
+def run_short_draft(
+    *,
+    output_root: Path,
+    stream_id: str,
+    video_encoder: str = "gpu",
+) -> Callable[[ProgressCb], dict[str, Any]]:
+    def _run(log: ProgressCb) -> dict[str, Any]:
+        from highlight.config import video_encoder_scope, which_ffmpeg
+        from highlight.shorts import build_short_drafts, resolve_highlight_dir
+
+        which_ffmpeg()
+        highlight = resolve_highlight_dir(stream_id, output_root)
+        with video_encoder_scope(video_encoder):
+            outs = build_short_drafts(
+                highlight,
+                work=highlight.parent,
+                on_progress=log,
+            )
+        return {"outs": [str(path) for path in outs], "count": len(outs)}
+
+    return _run
+
+
 def run_shortlist(
     *,
     output_root: Path,
