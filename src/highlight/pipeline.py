@@ -10,6 +10,7 @@ from rich.progress import Progress, SpinnerColumn, TextColumn
 from highlight.config import (
     ASR_COMPUTE_TYPE,
     ASR_DEVICE_DEFAULT,
+    ASR_ENGINE_DEFAULT,
     FAREWELL_MAX_SEC,
     GREETING_MAX_SEC,
     BOOKEND_KINDS,
@@ -23,6 +24,8 @@ from highlight.config import (
     find_intro_sound,
     mode_output_name,
     normalize_quality,
+    parse_asr_engine,
+    bind_asr_engine,
     write_json,
 )
 from highlight.chapters import (
@@ -41,6 +44,7 @@ from highlight.snap import (
     edge_text,
     enforce_non_hook_disjoint,
     fill_from_candidates,
+    fit_clip_budget,
     resolve_story_windows,
     snap_bookend,
     snap_clips,
@@ -54,6 +58,7 @@ from highlight.speech_trim import (
     split_clips_on_local_speech,
     trim_highlight_clips,
 )
+from highlight.clip_verify import verify_highlight_clips
 from highlight.transcript import (
     assign_streamer_roles,
     cues_from_captions,
@@ -98,6 +103,7 @@ def run_pipeline(
     output_root: Path = Path("output"),
     quality: int = 1080,
     asr: AsrBackend = DEFAULT_ASR,  # type: ignore[assignment]
+    asr_engine: str = ASR_ENGINE_DEFAULT,
     whisper_model: str = WHISPER_MODEL_DEFAULT,
     device: str = ASR_DEVICE_DEFAULT,
     chat_nicks: Path | None = None,
@@ -113,6 +119,7 @@ def run_pipeline(
     if keep_plan:
         from_cache = True
     quality = normalize_quality(quality)
+    bind_asr_engine(asr_engine)
 
     console.rule("[bold]метаданные")
     console.print("[dim]спрашиваю YouTube, это может занять 10–60 секунд…[/]")
@@ -145,6 +152,7 @@ def run_pipeline(
         work,
         from_cache=from_cache,
         asr=asr,
+        asr_engine=asr_engine,
         whisper_model=whisper_model,
         device=device,
     )
@@ -329,6 +337,15 @@ def run_pipeline(
                 compute_type=ASR_COMPUTE_TYPE,
                 on_progress=lambda msg: console.print(f"  {msg}"),
             )
+            highlight.clips = refine_clips_with_words(
+                highlight.clips,
+                utterances,
+                audio_wav if audio_wav.exists() else None,
+                model_size=whisper_model,
+                device=device,
+                compute_type=ASR_COMPUTE_TYPE,
+                on_progress=lambda msg: console.print(f"  {msg}"),
+            )
             highlight.clips = clamp_fades_to_speech(highlight.clips)
             if len(highlight.clips) != n_keep:
                 console.print(
@@ -373,13 +390,13 @@ def run_pipeline(
             chosen_min = max(
                 float(MIN_DURATION_MIN), min(float(MAX_DURATION_MIN), chosen_min)
             )
-            highlight.target_duration_min = chosen_min
-            target_sec = max(60.0, chosen_min * 60.0 - edit_overhead)
+            highlight.target_duration_min = float(PREFERRED_DURATION_MIN)
+            target_sec = max(60.0, PREFERRED_DURATION_MIN * 60.0 - edit_overhead)
             max_sec = max(120.0, MAX_DURATION_MIN * 60.0 - edit_overhead)
             min_sec = max(60.0, MIN_DURATION_MIN * 60.0 - edit_overhead)
             console.print(
-                f"{duration_source}: хронометраж ~{chosen_min:.1f} мин "
-                f"(цель {PREFERRED_DURATION_MIN}, допустимо "
+                f"{duration_source}: набор ~{chosen_min:.1f} мин "
+                f"(сборка к {PREFERRED_DURATION_MIN}, допустимо "
                 f"{MIN_DURATION_MIN}–{MAX_DURATION_MIN}; "
                 f"служебные части ~{edit_overhead / 60:.1f} мин)"
             )
@@ -462,16 +479,98 @@ def run_pipeline(
                 compute_type=ASR_COMPUTE_TYPE,
                 on_progress=lambda msg: console.print(f"  {msg}"),
             )
+            highlight.clips = refine_clips_with_words(
+                highlight.clips,
+                utterances,
+                audio_wav if audio_wav.exists() else None,
+                model_size=whisper_model,
+                device=device,
+                compute_type=ASR_COMPUTE_TYPE,
+                on_progress=lambda msg: console.print(f"  {msg}"),
+            )
             highlight.clips = clamp_fades_to_speech(highlight.clips)
             if len(highlight.clips) != n_pieces:
                 console.print(
                     f"паузы без речи: {n_pieces} → {len(highlight.clips)} клипов"
                 )
+            clip_sec = sum(c.duration for c in highlight.clips)
+            if clip_sec < min_sec:
+                n_fill = len(highlight.clips)
+                highlight.clips = fill_from_candidates(
+                    highlight.clips,
+                    candidates,
+                    utterances,
+                    target_sec=target_sec,
+                    max_sec=max_sec,
+                    min_sec=min_sec,
+                    stories=(mode != "hype"),
+                    by_time=True,
+                )
+                added = len(highlight.clips) - n_fill
+                if added:
+                    console.print(
+                        f"добор после пауз: +{added}, "
+                        f"~{sum(c.duration for c in highlight.clips) / 60:.1f} мин"
+                    )
+                    highlight.clips = refine_clips_with_words(
+                        highlight.clips,
+                        utterances,
+                        audio_wav if audio_wav.exists() else None,
+                        model_size=whisper_model,
+                        device=device,
+                        compute_type=ASR_COMPUTE_TYPE,
+                        on_progress=lambda msg: console.print(f"  {msg}"),
+                    )
+                    n_split2 = len(highlight.clips)
+                    highlight.clips = split_clips_on_local_speech(
+                        highlight.clips,
+                        audio_wav if audio_wav.exists() else None,
+                        fragments,
+                        model_size=whisper_model,
+                        device=device,
+                        compute_type=ASR_COMPUTE_TYPE,
+                        on_progress=lambda msg: console.print(f"  {msg}"),
+                    )
+                    highlight.clips = refine_clips_with_words(
+                        highlight.clips,
+                        utterances,
+                        audio_wav if audio_wav.exists() else None,
+                        model_size=whisper_model,
+                        device=device,
+                        compute_type=ASR_COMPUTE_TYPE,
+                        on_progress=lambda msg: console.print(f"  {msg}"),
+                    )
+                    highlight.clips = clamp_fades_to_speech(highlight.clips)
+                    if len(highlight.clips) != n_split2:
+                        console.print(
+                            f"паузы без речи: {n_split2} → {len(highlight.clips)} клипов"
+                        )
+                still = sum(c.duration for c in highlight.clips)
+                if still < min_sec:
+                    console.print(
+                        f"[yellow]добор: не хватило кандидатов, "
+                        f"~{still / 60:.1f} мин (пол {MIN_DURATION_MIN})[/]"
+                    )
             n_hooks = sum(1 for c in highlight.clips if c.kind == "hook")
             highlight.clips = drop_empty_hooks(highlight.clips, utterances)
             dropped_dead = n_hooks - sum(1 for c in highlight.clips if c.kind == "hook")
             if dropped_dead:
                 console.print(f"[dim]хуков без речи отброшено: {dropped_dead}[/]")
+            packed = sum(c.duration for c in highlight.clips)
+            ceiling = min(max_sec, target_sec * 1.04)
+            if packed > ceiling + 0.5:
+                highlight.clips = fit_clip_budget(
+                    highlight.clips,
+                    target_sec=target_sec,
+                    max_sec=max_sec,
+                    min_sec=min_sec,
+                )
+                now = sum(c.duration for c in highlight.clips)
+                if abs(now - packed) > 0.5:
+                    console.print(
+                        f"уложил хронометраж: ~{packed / 60:.1f} → ~{now / 60:.1f} мин "
+                        f"(цель {PREFERRED_DURATION_MIN}, потолок {MAX_DURATION_MIN})"
+                    )
             if not highlight.clips:
                 raise RuntimeError(f"После snap не осталось клипов в режиме {mode}.")
 
@@ -484,6 +583,37 @@ def run_pipeline(
             )
         if not highlight.clips:
             raise RuntimeError(f"После удаления повторов не осталось клипов в режиме {mode}.")
+        fragments = fragments_for_work(work, utterances)
+        n_script = len(highlight.clips)
+        highlight.clips = verify_highlight_clips(
+            highlight.clips,
+            audio_wav if audio_wav.exists() else None,
+            fragments,
+            utterances,
+            on_progress=lambda msg: console.print(f"  {msg}"),
+        )
+        dropped_script = n_script - len(highlight.clips)
+        if dropped_script:
+            console.print(f"[dim]клипов отброшено по тексту: {dropped_script}[/]")
+        highlight.clips = enforce_non_hook_disjoint(highlight.clips, utterances)
+        if not keep_plan:
+            packed = sum(c.duration for c in highlight.clips)
+            ceiling = min(max_sec, target_sec * 1.04)
+            if packed > ceiling + 0.5:
+                highlight.clips = fit_clip_budget(
+                    highlight.clips,
+                    target_sec=target_sec,
+                    max_sec=max_sec,
+                    min_sec=min_sec,
+                )
+                now = sum(c.duration for c in highlight.clips)
+                if abs(now - packed) > 0.5:
+                    console.print(
+                        f"уложил хронометраж после текста: ~{packed / 60:.1f} → ~{now / 60:.1f} мин"
+                    )
+        highlight.clips = clamp_fades_to_speech(highlight.clips)
+        if not highlight.clips:
+            raise RuntimeError(f"После проверки текста не осталось клипов в режиме {mode}.")
         write_json(dest / "edges.json", edge_records(highlight.clips))
         _print_edge_logs(highlight.clips)
         highlight.video_id = highlight.video_id or meta.id
@@ -503,6 +633,7 @@ def run_pipeline(
             intro_sec=intro_off,
             bridge_sec=bridge_off,
             credits_sec=cred_off,
+            stream_date=meta.upload_date,
         )
         write_json(plan_path, highlight.to_dict())
         (dest / "chapters.txt").write_text(
@@ -653,20 +784,25 @@ def _load_utterances(
     *,
     from_cache: bool,
     asr: str,
+    asr_engine: str = ASR_ENGINE_DEFAULT,
     whisper_model: str,
     device: str,
 ) -> list[Utterance]:
-    local_cache = work / "asr" / "utterances_local.json"
+    engine = parse_asr_engine(asr_engine)
+    local_cache = work / "asr" / f"utterances_{engine}.json"
+    whisper_legacy = work / "asr" / "utterances_local.json"
     legacy = work / "utterances.json"
     if from_cache:
-        for path in (local_cache, legacy):
+        paths = [local_cache]
+        if engine == "whisper":
+            paths.append(whisper_legacy)
+            paths.append(legacy)
+        for path in paths:
             if path.exists():
-                import json
-
                 raw = json.loads(path.read_text(encoding="utf-8"))
                 return [Utterance(**{k: v for k, v in row.items() if k in Utterance.__dataclass_fields__}) for row in raw]
 
-    console.rule(f"[bold]расшифровка ({asr})")
+    console.rule(f"[bold]расшифровка ({asr}" + (f"/{engine}" if asr == "local" else "") + ")")
     audio_path = work / "cache" / "audio.wav"
 
     if asr == "local":
@@ -688,6 +824,7 @@ def _load_utterances(
             work / "asr",
             model_size=whisper_model,
             device=device,
+            engine=engine,
             on_progress=on_progress,
         )
 

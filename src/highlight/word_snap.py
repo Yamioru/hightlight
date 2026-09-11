@@ -38,7 +38,7 @@ def refine_clips_with_words(
     compute_type: str = ASR_COMPUTE_TYPE,
     on_progress: ProgressCb = None,
 ) -> list[HighlightClip]:
-    """Move clip edges to Whisper word bounds. Never cut inside a word."""
+    """Move clip edges to word bounds. Never cut inside a word."""
     if not clips:
         return clips
     if not audio_path or not audio_path.exists():

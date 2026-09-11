@@ -4,7 +4,7 @@
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <title>Highlight</title>
-  <link rel="stylesheet" href="/static/app.css?v=20260828-draft-preview">
+  <link rel="stylesheet" href="/static/app.css?v=20260911-asr-switch">
 </head>
 <body>
   <header class="top">
@@ -16,14 +16,22 @@
       </div>
     </button>
     <div class="top-tools">
-      <label class="enc-switch" title="Только нарезка и склейка. Whisper и обложка не меняются.">
+      <label class="enc-switch" title="Только нарезка и склейка. Распознавание речи — соседний переключатель.">
         Видео
         <select id="videoEncoder">
           <option value="gpu" selected>GPU</option>
           <option value="cpu">CPU</option>
         </select>
       </label>
+      <label class="enc-switch" title="Whisper или GigaAM: расшифровка, края клипов и проверка текста.">
+        Речь
+        <select id="asrEngine">
+          <option value="whisper">Whisper</option>
+          <option value="gigaam">GigaAM</option>
+        </select>
+      </label>
       <div class="yt-chip" id="ytChip">YouTube: …</div>
+      <button type="button" class="danger compact" id="btnQuit" title="Остановить сервер Highlight">Закрыть</button>
     </div>
   </header>
 
@@ -68,7 +76,7 @@
 
       <section class="card dim" id="shortCard">
         <h2>TOP-10 моментов для шортсов</h2>
-        <p class="lede">Сначала собираются <strong>черновики всех 10</strong> в низком качестве с авто-вебкой и низом — сразу после TOP-10 или кнопкой. Превью справа. Для 1080p отметьте нужные, задайте вебку и низ, затем соберите выбранные.</p>
+        <p class="lede">Сначала собираются <strong>черновики всех 10</strong> в низком качестве с авто-вебкой и низом — сразу после TOP-10 или кнопкой. Превью справа. Для 1080p отметьте нужные, задайте вебку и низ: нарезка как в черновике, только качество.</p>
         <button type="button" id="btnShortlistProject">Собрать заново по всему стриму</button>
         <div id="shortCandidates" class="short-candidates"></div>
         <p class="hint" id="shortCandidatesEmpty">Сначала соберите 240p-превью, чтобы Gemini подготовил TOP-10.</p>
@@ -136,6 +144,14 @@
           <button type="button" class="danger" id="btnUploadHl">Загрузить хайлайт…</button>
           <button type="button" class="danger" id="btnUploadShort">Загрузить шортс…</button>
           <button type="button" class="danger" id="btnUploadShortCap">Загрузить шортс с текстом…</button>
+        </div>
+        <div class="row">
+          <label>Оставить последних хайлайтов
+            <input id="ytKeepHighlights" type="number" min="1" max="200" value="10">
+          </label>
+        </div>
+        <div class="actions">
+          <button type="button" class="danger" id="btnYtPrune">Удалить старые хайлайты…</button>
         </div>
 
         <h3>Уже залитый ролик</h3>
@@ -215,6 +231,11 @@
     </form>
   </dialog>
 
-  <script src="/static/app.js?v=20260828-draft-preview"></script>
+  <div id="uiClosed" class="ui-closed" hidden>
+    <p>Highlight закрыт.</p>
+    <p class="muted">Вкладку можно закрыть. Снова открыть: ярлык или <code>highlight ui</code>.</p>
+  </div>
+
+  <script src="/static/app.js?v=20260911-asr-switch"></script>
 </body>
 </html>

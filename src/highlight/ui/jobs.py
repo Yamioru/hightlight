@@ -8,12 +8,29 @@ import time
 import uuid
 from collections import deque
 from dataclasses import dataclass, field
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any, Callable
+from zoneinfo import ZoneInfo
 
 _ANSI = re.compile(r"\x1b\[[0-9;?]*[ -/]*[@-~]|\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)")
+_RESUMABLE_KINDS = frozenset({"run", "short_draft", "short", "shortlist"})
+_LOG_STAMP = re.compile(r"^\[\d{2}:\d{2}:\d{2}\]\s")
+try:
+    _MSK = ZoneInfo("Europe/Moscow")
+except Exception:
+    _MSK = timezone(timedelta(hours=3))
+_ASYNCIO_NOISE = re.compile(
+    r"ProactorBasePipeTransport|_call_connection_lost|WinError 10054|"
+    r"Exception in callback |asyncio[/\\](?:events|proactor_events)\.py",
+    re.I,
+)
 
 ProgressCb = Callable[[str], None]
+
+
+def _log_clock() -> str:
+    return datetime.now(_MSK).strftime("%H:%M:%S")
 
 
 @dataclass
@@ -37,8 +54,10 @@ class Job:
 
     def emit(self, line: str) -> None:
         text = (line or "").strip()
-        if not text:
+        if not text or _ASYNCIO_NOISE.search(text):
             return
+        if not _LOG_STAMP.match(text):
+            text = f"[{_log_clock()}] {text}"
         with self._cv:
             self.log.append(text)
             self._cv.notify_all()
@@ -64,11 +83,24 @@ class Job:
             "result": self.result,
             "params": self.params,
             "cancel_requested": self.cancel_requested,
-            "can_resume": self.kind == "run"
+            "can_resume": self.kind in _RESUMABLE_KINDS
+            and bool(self.params)
             and status in {"error", "cancelled", "interrupted"},
             "log_tail": lines[-40:],
             "log_lines": len(lines),
         }
+
+    def stream_id(self) -> str:
+        params = self.params or {}
+        sid = str(params.get("stream_id") or "").strip()
+        if sid:
+            return sid
+        url = str(params.get("url") or "").strip()
+        if url:
+            from highlight.youtube import video_id_from_url
+
+            return str(video_id_from_url(url) or "").strip()
+        return str((self.result or {}).get("stream_id") or "").strip()
 
     def persistent_dict(self) -> dict[str, Any]:
         data = self.to_dict()
@@ -84,6 +116,7 @@ class _LogIO:
         self._emit = emit
         self._fallback = fallback
         self._buf = ""
+        self._skip_asyncio = 0
 
     def write(self, data: Any) -> int:
         if data is None:
@@ -98,8 +131,24 @@ class _LogIO:
         while "\n" in self._buf:
             line, self._buf = self._buf.split("\n", 1)
             cleaned = _ANSI.sub("", line).strip()
-            if cleaned:
-                self._emit(cleaned)
+            if not cleaned:
+                continue
+            if _ASYNCIO_NOISE.search(cleaned) or (
+                self._skip_asyncio > 0
+                and (
+                    cleaned.startswith("File ")
+                    or cleaned.startswith("self.")
+                    or cleaned.startswith("Traceback")
+                    or cleaned.startswith("handle:")
+                    or cleaned.startswith("ConnectionResetError")
+                )
+            ):
+                self._skip_asyncio = 12
+                if "ConnectionResetError" in cleaned or "WinError 10054" in cleaned:
+                    self._skip_asyncio = 0
+                continue
+            self._skip_asyncio = 0
+            self._emit(cleaned)
         return len(data) if not isinstance(data, str) else len(data)
 
     def flush(self) -> None:
@@ -150,9 +199,13 @@ class JobRunner:
         label: str,
         run: Callable[[ProgressCb], dict[str, Any] | None],
         params: dict[str, Any] | None = None,
+        job_id: str | None = None,
     ) -> Job:
+        jid = (job_id or "").strip() or uuid.uuid4().hex[:12]
+        if not re.fullmatch(r"[a-f0-9]{8,16}", jid):
+            jid = uuid.uuid4().hex[:12]
         job = Job(
-            id=uuid.uuid4().hex[:12],
+            id=jid,
             kind=kind,
             label=label,
             params=dict(params or {}),
@@ -160,10 +213,26 @@ class JobRunner:
         job._run = run
         job._persist = self._persist_throttled
         with self._cv:
+            if job.id in self._jobs:
+                job.id = uuid.uuid4().hex[:12]
             self._jobs[job.id] = job
             self._order.append(job.id)
             self._queue.append(job.id)
+            current_id = self._current
+            waiting_ids = list(self._queue)
             self._cv.notify_all()
+        current = self._jobs.get(current_id) if current_id else None
+        waiting = [self._jobs[jid] for jid in waiting_ids if jid in self._jobs]
+        pos = next((i for i, item in enumerate(waiting) if item.id == job.id), 0) + 1
+        if current is not None and current.id != job.id and current.status == "running":
+            extra = [item.label for item in waiting if item.id not in {job.id, current.id}]
+            more = f", ещё: {', '.join(extra)}" if extra else ""
+            current.emit(f"очередь: {job.label} (позиция {pos}){more}")
+            job.emit(
+                f"ожидание очереди ({pos}/{len(waiting)}): сейчас «{current.label}»"
+            )
+        elif len(waiting) > 1:
+            job.emit(f"ожидание очереди ({pos}/{len(waiting)})")
         self._persist()
         return job
 
@@ -223,6 +292,25 @@ class JobRunner:
                 return None
             return self._jobs.get(self._current)
 
+    def active_jobs(self) -> list[Job]:
+        with self._lock:
+            ids: list[str] = []
+            if self._current:
+                ids.append(self._current)
+            ids.extend(jid for jid in self._queue if jid != self._current)
+            return [self._jobs[jid] for jid in ids if jid in self._jobs]
+
+    def active_job_for_stream(self, stream_id: str) -> Job | None:
+        sid = (stream_id or "").strip()
+        if not sid:
+            return None
+        for job in self.active_jobs():
+            if job.stream_id() == sid:
+                return job
+            if sid in (job.label or ""):
+                return job
+        return None
+
     def list_jobs(self) -> list[dict[str, Any]]:
         with self._lock:
             ids = list(self._order)
@@ -261,7 +349,18 @@ class JobRunner:
         job.status = "running"
         job.started = time.time()
         self._persist()
-        job.emit(f"— {job.label}")
+        queued_already = any("ожидание очереди" in line for line in job.log)
+        with self._lock:
+            waiting = [
+                self._jobs[jid].label
+                for jid in self._queue
+                if jid in self._jobs
+            ]
+        if queued_already or waiting:
+            extra = f"; ещё ждут: {', '.join(waiting)}" if waiting else ""
+            job.emit(f"— {job.label} (из очереди{extra})")
+        else:
+            job.emit(f"— {job.label}")
 
         def progress(line: str) -> None:
             job.emit(line)
@@ -409,13 +508,15 @@ def run_assemble(
     no_cover: bool,
     skip_download: bool,
     video_encoder: str = "gpu",
+    asr_engine: str = "whisper",
 ) -> Callable[[ProgressCb], dict[str, Any]]:
     def _run(log: ProgressCb) -> dict[str, Any]:
-        from highlight.config import video_encoder_scope, which_ffmpeg
+        from highlight.config import asr_engine_scope, parse_asr_engine, video_encoder_scope, which_ffmpeg
         from highlight.pipeline import run_pipeline
 
         which_ffmpeg()
-        with video_encoder_scope(video_encoder):
+        engine = parse_asr_engine(asr_engine)
+        with video_encoder_scope(video_encoder), asr_engine_scope(engine):
             run_pipeline(
                 url,
                 modes=["mix"],
@@ -427,6 +528,7 @@ def run_assemble(
                 quality=quality,
                 keep_plan=keep_plan,
                 no_short=no_short,
+                asr_engine=engine,
             )
         return {"ok": True}
 
@@ -444,16 +546,17 @@ def run_short(
     highlight_id: str | None,
     selected_ranks: list[int] | None = None,
     video_encoder: str = "gpu",
+    asr_engine: str = "whisper",
 ) -> Callable[[ProgressCb], dict[str, Any]]:
     def _run(log: ProgressCb) -> dict[str, Any]:
-        from highlight.config import video_encoder_scope, which_ffmpeg
+        from highlight.config import asr_engine_scope, parse_asr_engine, video_encoder_scope, which_ffmpeg
         from highlight.shorts import build_short, resolve_highlight_dir
 
         which_ffmpeg()
         highlight = resolve_highlight_dir(stream_id, output_root)
-        if not (highlight / "highlight.json").is_file():
+        if selected_ranks is None and not (highlight / "highlight.json").is_file():
             raise RuntimeError(f"Нет highlight.json в {highlight}")
-        with video_encoder_scope(video_encoder):
+        with video_encoder_scope(video_encoder), asr_engine_scope(parse_asr_engine(asr_engine)):
             out = build_short(
                 highlight,
                 work=highlight.parent,
@@ -475,18 +578,21 @@ def run_short_draft(
     output_root: Path,
     stream_id: str,
     video_encoder: str = "gpu",
+    asr_engine: str = "whisper",
+    skip_done: bool = False,
 ) -> Callable[[ProgressCb], dict[str, Any]]:
     def _run(log: ProgressCb) -> dict[str, Any]:
-        from highlight.config import video_encoder_scope, which_ffmpeg
+        from highlight.config import asr_engine_scope, parse_asr_engine, video_encoder_scope, which_ffmpeg
         from highlight.shorts import build_short_drafts, resolve_highlight_dir
 
         which_ffmpeg()
         highlight = resolve_highlight_dir(stream_id, output_root)
-        with video_encoder_scope(video_encoder):
+        with video_encoder_scope(video_encoder), asr_engine_scope(parse_asr_engine(asr_engine)):
             outs = build_short_drafts(
                 highlight,
                 work=highlight.parent,
                 on_progress=log,
+                skip_done=skip_done,
             )
         return {"outs": [str(path) for path in outs], "count": len(outs)}
 
@@ -700,5 +806,17 @@ def run_yt_login() -> Callable[[ProgressCb], dict[str, Any]]:
         me = channel_me(force_login=True)
         log(f"канал: {me.get('title') or me.get('id')}")
         return me
+
+    return _run
+
+
+def run_yt_prune(
+    *,
+    keep: int,
+) -> Callable[[ProgressCb], dict[str, Any]]:
+    def _run(log: ProgressCb) -> dict[str, Any]:
+        from highlight.yt_upload import delete_old_highlights
+
+        return delete_old_highlights(keep=keep, on_progress=log)
 
     return _run

@@ -53,6 +53,7 @@ class VideoMeta:
     category_name: str = "Gaming"
     game: str = ""
     game_en: str = ""
+    upload_date: str = ""  # YYYYMMDD, calendar day of the stream (MSK)
 
 
 @dataclass
@@ -75,6 +76,7 @@ class HighlightClip:
     score: float
     hook: str
     reason: str = ""
+    script: str = ""
     complete: bool = True
     protected: bool = False
     flavor: str = ""

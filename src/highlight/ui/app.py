@@ -19,6 +19,7 @@ from pydantic import BaseModel, Field
 from highlight.config import (
     ROOT,
     YT_TAGS_FILE,
+    parse_asr_engine,
     parse_video_encoder,
     save_youtube_tags_text,
     video_encoder_status,
@@ -35,9 +36,11 @@ from highlight.ui.jobs import (
     run_upload,
     run_upload_bundle,
     run_yt_login,
+    run_yt_prune,
     wait_job_lines,
 )
 from highlight.ui.projects import (
+    delete_project,
     highlight_dir,
     list_projects,
     output_root,
@@ -46,7 +49,7 @@ from highlight.ui.projects import (
 )
 
 STATIC = Path(__file__).resolve().parent / "static"
-_MEDIA_OK = {".jpg", ".jpeg", ".png", ".webp", ".mp4", ".txt", ".json"}
+_MEDIA_OK = {".jpg", ".jpeg", ".png", ".webp", ".mp4", ".txt", ".json", ".wav"}
 
 
 class WebcamBody(BaseModel):
@@ -62,6 +65,7 @@ class RunBody(BaseModel):
     no_cover: bool = False
     skip_download: bool = False
     video_encoder: Literal["gpu", "cpu", "auto"] = "gpu"
+    asr_engine: Literal["whisper", "gigaam"] = "whisper"
 
 
 class ShortBody(BaseModel):
@@ -73,11 +77,14 @@ class ShortBody(BaseModel):
     highlight_id: str | None = None
     selected_ranks: list[int] = Field(default_factory=list)
     video_encoder: Literal["gpu", "cpu", "auto"] = "gpu"
+    asr_engine: Literal["whisper", "gigaam"] = "whisper"
 
 
 class ShortDraftBody(BaseModel):
     stream_id: str
     video_encoder: Literal["gpu", "cpu", "auto"] = "gpu"
+    asr_engine: Literal["whisper", "gigaam"] = "whisper"
+    skip_done: bool = True
 
 
 class ShortlistBody(BaseModel):
@@ -126,6 +133,11 @@ class TagsBody(BaseModel):
     text: str = ""
 
 
+class PruneHighlightsBody(BaseModel):
+    confirmed: bool
+    keep: int = 10
+
+
 def create_app(output: Path | None = None) -> FastAPI:
     root = output_root(output or (ROOT / "output"))
     runner = JobRunner(root)
@@ -165,15 +177,33 @@ def create_app(output: Path | None = None) -> FastAPI:
         fn: Any,
         *,
         params: dict[str, Any] | None = None,
+        job_id: str | None = None,
     ) -> dict[str, Any]:
-        job = _runner().submit(kind, label, fn, params=params)
+        job = _runner().submit(kind, label, fn, params=params, job_id=job_id)
         return job.to_dict()
+
+    def _shortlist_has_candidates(stream_id: str, url: str) -> bool:
+        from highlight.shorts import load_short_candidates, resolve_highlight_dir
+        from highlight.youtube import video_id_from_url
+
+        sid = (stream_id or "").strip() or str(video_id_from_url(url or "") or "")
+        if not sid:
+            return False
+        return bool(load_short_candidates(resolve_highlight_dir(sid, _root())))
 
     def _job_or_404(job_id: str):
         job = _runner().get(job_id)
         if job is None:
             raise HTTPException(404, "Нет такой задачи")
         return job
+
+    def _exit_soon() -> None:
+        def terminate() -> None:
+            os._exit(0)
+
+        timer = Timer(0.45, terminate)
+        timer.daemon = True
+        timer.start()
 
     def _restart_server_after_exit(port: int) -> None:
         flags = (
@@ -207,13 +237,7 @@ def create_app(output: Path | None = None) -> FastAPI:
             creationflags=flags,
             close_fds=True,
         )
-
-        def terminate() -> None:
-            os._exit(0)
-
-        timer = Timer(0.75, terminate)
-        timer.daemon = True
-        timer.start()
+        _exit_soon()
 
     def _cover_path(stream_id: str, target: str, cover_name: str | None) -> Path | None:
         hl = highlight_dir(_root(), stream_id)
@@ -246,6 +270,11 @@ def create_app(output: Path | None = None) -> FastAPI:
     def health() -> dict[str, Any]:
         return {"ok": True, "output": str(_root()), "video": video_encoder_status()}
 
+    @app.post("/api/shutdown")
+    def api_shutdown() -> dict[str, Any]:
+        _exit_soon()
+        return {"ok": True, "closing": True}
+
     @app.get("/api/projects")
     def api_projects() -> dict[str, Any]:
         return {"output": str(_root()), "projects": list_projects(_root())}
@@ -253,6 +282,31 @@ def create_app(output: Path | None = None) -> FastAPI:
     @app.get("/api/projects/{stream_id}")
     def api_project(stream_id: str) -> dict[str, Any]:
         return _project(stream_id)
+
+    @app.delete("/api/projects/{stream_id}")
+    def api_delete_project(
+        stream_id: str,
+        confirmed: bool = Query(default=False),
+    ) -> dict[str, Any]:
+        if not confirmed:
+            raise HTTPException(400, "Удаление только после подтверждения")
+        _project(stream_id)
+        busy = _runner().active_job_for_stream(stream_id)
+        if busy is not None:
+            raise HTTPException(
+                409,
+                f"Сначала дождитесь задачи «{busy.label}»",
+            )
+        try:
+            delete_project(_root(), stream_id)
+        except FileNotFoundError as exc:
+            raise HTTPException(404, f"Нет проекта {stream_id}") from exc
+        except OSError as exc:
+            raise HTTPException(
+                409,
+                f"Не удалось удалить папку: {exc}",
+            ) from exc
+        return {"ok": True, "stream_id": stream_id, "deleted": True}
 
     @app.get("/api/projects/{stream_id}/publish-plan")
     def api_publish_plan(stream_id: str) -> dict[str, Any]:
@@ -288,7 +342,11 @@ def create_app(output: Path | None = None) -> FastAPI:
         if not path.is_file():
             raise HTTPException(404, "Нет файла")
         mime, _ = mimetypes.guess_type(str(path))
-        return FileResponse(path, media_type=mime or "application/octet-stream")
+        return FileResponse(
+            path,
+            media_type=mime or "application/octet-stream",
+            headers={"Cache-Control": "no-store, max-age=0"},
+        )
 
     @app.get("/api/projects/{stream_id}/webcam")
     def api_webcam_get(stream_id: str) -> dict[str, Any]:
@@ -463,6 +521,7 @@ def create_app(output: Path | None = None) -> FastAPI:
                 no_cover=body.no_cover,
                 skip_download=body.skip_download,
                 video_encoder=parse_video_encoder(body.video_encoder),
+                asr_engine=parse_asr_engine(body.asr_engine),
             ),
             params=params,
         )
@@ -470,13 +529,64 @@ def create_app(output: Path | None = None) -> FastAPI:
     @app.post("/api/jobs/{job_id}/resume")
     def api_job_resume(job_id: str) -> dict[str, Any]:
         previous = _job_or_404(job_id)
-        if previous.kind != "run" or not previous.params:
+        if previous.kind not in {"run", "short_draft", "short", "shortlist"} or not previous.params:
             raise HTTPException(400, "Эту задачу нельзя продолжить")
         if previous.status not in {"error", "cancelled", "interrupted"}:
             raise HTTPException(400, "Задача ещё не завершена")
         params = dict(previous.params)
-        params["from_cache"] = True
-        return api_run(RunBody(**params))
+        if previous.kind == "run":
+            params["from_cache"] = True
+            return api_run(RunBody(**params))
+        if previous.kind == "short_draft":
+            sid = str(params.get("stream_id") or "")
+            if not sid:
+                raise HTTPException(400, "Нет stream_id у черновиков")
+            enc = parse_video_encoder(str(params.get("video_encoder") or "gpu"))
+            engine = parse_asr_engine(str(params.get("asr_engine") or "whisper"))
+            _project(sid)
+            return _submit(
+                "short_draft",
+                f"черновики шортсов {sid}",
+                run_short_draft(
+                    output_root=_root(),
+                    stream_id=sid,
+                    video_encoder=enc,
+                    asr_engine=engine,
+                    skip_done=True,
+                ),
+                params={"stream_id": sid, "video_encoder": enc, "asr_engine": engine},
+            )
+        if previous.kind == "short":
+            return api_short(ShortBody(**params))
+        params["fresh"] = False
+        sid = str(params.get("stream_id") or "").strip()
+        url = str(params.get("url") or "").strip()
+        if _shortlist_has_candidates(sid, url):
+            if not sid:
+                from highlight.youtube import video_id_from_url
+
+                sid = str(video_id_from_url(url) or "").strip()
+            if not sid:
+                raise HTTPException(400, "Нет stream_id, чтобы продолжить черновики")
+            enc = parse_video_encoder(str(params.get("video_encoder") or "gpu"))
+            engine = parse_asr_engine(str(params.get("asr_engine") or "whisper"))
+            try:
+                _project(sid)
+            except HTTPException:
+                pass
+            return _submit(
+                "short_draft",
+                f"черновики шортсов {sid}",
+                run_short_draft(
+                    output_root=_root(),
+                    stream_id=sid,
+                    video_encoder=enc,
+                    asr_engine=engine,
+                    skip_done=True,
+                ),
+                params={"stream_id": sid, "video_encoder": enc, "asr_engine": engine},
+            )
+        return api_shortlist(ShortlistBody(stream_id=sid, url=url, fresh=False))
 
     @app.post("/api/jobs/short")
     def api_short(body: ShortBody) -> dict[str, Any]:
@@ -494,7 +604,9 @@ def create_app(output: Path | None = None) -> FastAPI:
                 highlight_id=(body.highlight_id or "").strip() or None,
                 selected_ranks=body.selected_ranks or None,
                 video_encoder=parse_video_encoder(body.video_encoder),
+                asr_engine=parse_asr_engine(body.asr_engine),
             ),
+            params=body.model_dump(),
         )
 
     @app.post("/api/jobs/short-draft")
@@ -507,8 +619,10 @@ def create_app(output: Path | None = None) -> FastAPI:
                 output_root=_root(),
                 stream_id=body.stream_id,
                 video_encoder=parse_video_encoder(body.video_encoder),
+                asr_engine=parse_asr_engine(body.asr_engine),
+                skip_done=body.skip_done,
             ),
-            params={"stream_id": body.stream_id},
+            params=body.model_dump(),
         )
 
     @app.post("/api/jobs/shortlist")
@@ -526,7 +640,7 @@ def create_app(output: Path | None = None) -> FastAPI:
                 url=url,
                 fresh=body.fresh,
             ),
-            params={"stream_id": stream_id, "url": url},
+            params={"stream_id": stream_id, "url": url, "fresh": body.fresh},
         )
 
     @app.post("/api/jobs/covers")
@@ -536,6 +650,7 @@ def create_app(output: Path | None = None) -> FastAPI:
             "covers",
             f"обложки {body.stream_id}",
             run_covers(output_root=_root(), stream_id=body.stream_id),
+            params={"stream_id": body.stream_id},
         )
 
     @app.post("/api/jobs/package")
@@ -572,6 +687,7 @@ def create_app(output: Path | None = None) -> FastAPI:
                 no_cover=body.no_cover,
                 force_login=body.force_login,
             ),
+            params={"stream_id": body.stream_id, "video_id": vid, "target": body.target},
         )
 
     @app.post("/api/jobs/upload")
@@ -615,6 +731,11 @@ def create_app(output: Path | None = None) -> FastAPI:
                     base_date=body.base_date,
                     short_picks=[{"rank": p.rank, "file": p.file} for p in body.short_picks],
                 ),
+                params={
+                    "stream_id": body.stream_id,
+                    "target": body.target,
+                    "bundle": True,
+                },
             )
         return _submit(
             "upload",
@@ -628,6 +749,11 @@ def create_app(output: Path | None = None) -> FastAPI:
                 highlight_dir=hl,
                 package=body.package,
             ),
+            params={
+                "stream_id": body.stream_id,
+                "target": body.target,
+                "privacy": body.privacy,
+            },
         )
 
     @app.post("/api/jobs/yt-login")
@@ -651,6 +777,33 @@ def create_app(output: Path | None = None) -> FastAPI:
             return {"ok": True, "items": list_my_uploads(max_results=max_results)}
         except Exception as exc:
             return {"ok": False, "error": str(exc), "items": []}
+
+    @app.get("/api/youtube/highlights")
+    def api_yt_highlights(keep: int = Query(default=10, ge=1, le=200)) -> dict[str, Any]:
+        try:
+            from highlight.yt_upload import list_highlight_videos, plan_highlight_prune
+
+            listing = list_highlight_videos(force_login=False)
+            plan = plan_highlight_prune(listing["videos"], keep=keep)
+            return {
+                "ok": True,
+                "playlist_id": listing["playlist_id"],
+                "playlist_title": listing["playlist_title"],
+                **plan,
+            }
+        except Exception as exc:
+            return {"ok": False, "error": str(exc)}
+
+    @app.post("/api/jobs/yt-prune")
+    def api_yt_prune(body: PruneHighlightsBody) -> dict[str, Any]:
+        if not body.confirmed:
+            raise HTTPException(400, "Удаление только после подтверждения")
+        keep = max(1, min(200, int(body.keep)))
+        return _submit(
+            "yt-prune",
+            f"удаление старых хайлайтов, оставить {keep}",
+            run_yt_prune(keep=keep),
+        )
 
     @app.get("/api/tags")
     def api_tags_get(stream_id: str | None = Query(default=None)) -> dict[str, Any]:

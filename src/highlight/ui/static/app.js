@@ -14,10 +14,13 @@ const state = {
 };
 
 async function api(path, opts) {
-  const res = await fetch(path, {
-    headers: { "Content-Type": "application/json", ...(opts && opts.headers) },
-    ...opts,
-  });
+  opts = opts || {};
+  const headers = { ...(opts.headers || {}) };
+  const body = opts.body;
+  if (typeof body === "string" && !headers["Content-Type"]) {
+    headers["Content-Type"] = "application/json";
+  }
+  const res = await fetch(path, { ...opts, headers });
   const text = await res.text();
   let data = {};
   try {
@@ -57,17 +60,26 @@ function updateJobActions() {
   $("btnJobForceCancel").hidden = status !== "running";
   const jobResume = state.job && state.job.can_resume &&
     ["error", "cancelled", "interrupted"].includes(status);
-  const projectResume = state.selected && state.selected.can_resume && !active;
+  const shortFailed = state.job && ["short_draft", "short", "shortlist"].includes(state.job.kind)
+    && ["error", "cancelled", "interrupted"].includes(status);
+  const projectResume = state.selected && state.selected.can_resume && !active
+    && !jobResume && !shortFailed;
   $("btnJobResume").hidden = !(jobResume || projectResume);
 }
 
-function watchJob(job) {
+function watchJob(job, opts) {
+  const append = Boolean(opts && opts.append);
   if (state.es) {
     state.es.close();
     state.es = null;
   }
   state.job = job;
-  $("log").textContent = "";
+  if (append) {
+    logLine("");
+    logLine(`—— ${job.label || job.kind} ——`);
+  } else {
+    $("log").textContent = "";
+  }
   $("logTitle").textContent = job.label || "Лог";
   setLogStatus(job.status || "queued");
   updateJobActions();
@@ -96,18 +108,40 @@ function watchJob(job) {
       state.job.status = payload.status;
       state.job.result = payload.result || {};
       updateJobActions();
+      const follow = async () => {
+        if (payload.status === "ok") {
+          await maybeQueueDraft(job, payload.result);
+        }
+        await attachNextJob(job);
+      };
       if (payload.status === "ok") {
         refreshAll().then(() => {
           const id = parseVideoId($("runUrl").value);
           if (id && state.projects.some((p) => p.id === id)) selectProject(id);
-          maybeQueueDraft(job, payload.result);
-        });
+          return follow();
+        }).catch((err) => alert(err.message));
+      } else {
+        follow().catch((err) => alert(err.message));
       }
     }
   };
   es.onerror = () => {
     setLogStatus("соединение с логом прервалось");
   };
+}
+
+async function attachNextJob(finished) {
+  try {
+    const data = await api("/api/jobs");
+    const next = data.current
+      || (data.jobs || []).find((j) => ["queued", "running"].includes(j.status)
+        && (!finished || j.id !== finished.id));
+    if (!next || (finished && next.id === finished.id)) return;
+    if (state.job && state.job.id === next.id && state.es) return;
+    watchJob(next, { append: true });
+  } catch (_) {
+    /* keep the finished log if the next job cannot be attached */
+  }
 }
 
 function showStoredJob(job) {
@@ -126,7 +160,9 @@ async function restoreJob() {
     watchJob(active);
     return;
   }
-  const resumable = jobs.find((j) => j.can_resume);
+  const resumable = jobs
+    .filter((j) => j.can_resume)
+    .sort((a, b) => Number(b.finished || b.created || 0) - Number(a.finished || a.created || 0))[0];
   if (resumable) showStoredJob(resumable);
   else updateJobActions();
 }
@@ -139,6 +175,7 @@ function runBody(forceCache = false) {
     from_cache: forceCache || $("runFromCache").checked,
     no_short: $("runNoShort").checked,
     video_encoder: videoEncoder(),
+    asr_engine: asrEngine(),
   };
 }
 
@@ -180,13 +217,45 @@ async function forceCancelCurrentJob() {
   setLogStatus("сервер не поднялся — обновите страницу");
 }
 
+async function shutdownUi() {
+  const active = state.job && ["queued", "running"].includes(state.job.status);
+  const msg = active
+    ? "Идёт задача. Закрыть Highlight? Сборка оборвётся на полуслове."
+    : "Закрыть Highlight? Сервер на 127.0.0.1 остановится.";
+  if (!confirm(msg)) return;
+  if (state.es) {
+    state.es.close();
+    state.es = null;
+  }
+  try {
+    await api("/api/shutdown", { method: "POST" });
+  } catch (_) {
+    /* процесс мог уже выйти */
+  }
+  const pane = $("uiClosed");
+  if (pane) pane.hidden = false;
+}
+
+function jobStreamId(job) {
+  const params = (job && job.params) || {};
+  return params.stream_id || parseVideoId(params.url || "") || "";
+}
+
 async function resumeCurrentJob() {
-  const savedId = state.job && state.job.params
-    ? parseVideoId(state.job.params.url || "")
-    : "";
-  const savedMatchesSelection = !state.selected || savedId === state.selected.id;
-  if (state.job && state.job.can_resume && savedMatchesSelection &&
-      ["error", "cancelled", "interrupted"].includes(state.job.status)) {
+  const statusOk = state.job && ["error", "cancelled", "interrupted"].includes(state.job.status);
+  const shortKind = state.job && ["short_draft", "short", "shortlist"].includes(state.job.kind);
+  if (shortKind) {
+    if (state.job && state.job.can_resume && statusOk) {
+      releasePreviewVideos();
+      const job = await api(`/api/jobs/${state.job.id}/resume`, { method: "POST" });
+      watchJob(job);
+    }
+    return;
+  }
+  const savedId = jobStreamId(state.job);
+  const savedMatchesSelection = !state.selected || !savedId || savedId === state.selected.id;
+  if (state.job && state.job.can_resume && statusOk && savedMatchesSelection) {
+    releasePreviewVideos();
     const job = await api(`/api/jobs/${state.job.id}/resume`, { method: "POST" });
     watchJob(job);
     return;
@@ -201,6 +270,10 @@ function videoEncoder() {
   return $("videoEncoder").value === "cpu" ? "cpu" : "gpu";
 }
 
+function asrEngine() {
+  return $("asrEngine").value === "gigaam" ? "gigaam" : "whisper";
+}
+
 function bindEncoder() {
   const key = "highlight.videoEncoder";
   const saved = localStorage.getItem(key);
@@ -208,12 +281,44 @@ function bindEncoder() {
   $("videoEncoder").addEventListener("change", () => {
     localStorage.setItem(key, videoEncoder());
   });
+  const asrKey = "highlight.asrEngine";
+  const asrSaved = localStorage.getItem(asrKey);
+  if (asrSaved === "whisper" || asrSaved === "gigaam") $("asrEngine").value = asrSaved;
+  $("asrEngine").addEventListener("change", () => {
+    localStorage.setItem(asrKey, asrEngine());
+  });
+}
+
+async function attachSubmittedJob(job) {
+  const previous = state.job;
+  const keepWatching = Boolean(
+    previous && ["queued", "running"].includes(previous.status)
+  );
+  if (keepWatching && previous.id !== job.id) {
+    logLine(`[очередь] ${job.label || job.kind} — ждёт, пока закончится «${previous.label}»`);
+    return job;
+  }
+  if (!keepWatching && job.status === "queued") {
+    try {
+      const data = await api("/api/jobs");
+      const current = data.current;
+      if (current && current.id !== job.id) {
+        logLine(`[очередь] ${job.label || job.kind} — сейчас «${current.label}»`);
+        watchJob(current, { append: true });
+        return job;
+      }
+    } catch (_) {
+      /* fall through and watch the submitted job */
+    }
+  }
+  watchJob(job);
+  return job;
 }
 
 async function startJob(path, body) {
+  if (/short/i.test(path)) releasePreviewVideos();
   const job = await api(path, { method: "POST", body: JSON.stringify(body) });
-  watchJob(job);
-  return job;
+  return attachSubmittedJob(job);
 }
 
 async function startShortlist(streamId, url) {
@@ -229,10 +334,11 @@ async function startDraft(streamId) {
   return startJob("/api/jobs/short-draft", {
     stream_id: streamId,
     video_encoder: videoEncoder(),
+    asr_engine: asrEngine(),
   });
 }
 
-function maybeQueueDraft(job, result) {
+async function maybeQueueDraft(job, result) {
   if (!job || job.kind === "short_draft") return;
   const params = job.params || {};
   const afterShortlist = job.kind === "shortlist";
@@ -247,7 +353,7 @@ function maybeQueueDraft(job, result) {
     || (state.selected && state.selected.id)
     || "";
   if (!streamId) return;
-  startDraft(streamId).catch((err) => alert(err.message));
+  await startDraft(streamId);
 }
 
 function renderProjects() {
@@ -259,6 +365,7 @@ function renderProjects() {
     if (state.selected && state.selected.id === p.id) li.classList.add("active");
     const btn = document.createElement("button");
     btn.type = "button";
+    btn.className = "plist-open";
     const tags = [];
     if (p.has_highlight) tags.push('<span class="tag on">mp4</span>');
     if ((p.draft_shorts || []).length) {
@@ -273,7 +380,18 @@ function renderProjects() {
       <span class="muted">${esc(p.id)}</span>
       <span class="s">${tags.join("")}</span>`;
     btn.addEventListener("click", () => selectProject(p.id));
+    const del = document.createElement("button");
+    del.type = "button";
+    del.className = "plist-del";
+    del.title = "Удалить папку проекта с диска";
+    del.setAttribute("aria-label", `Удалить ${p.title || p.id}`);
+    del.textContent = "×";
+    del.addEventListener("click", (ev) => {
+      ev.stopPropagation();
+      confirmDeleteProject(p);
+    });
     li.appendChild(btn);
+    li.appendChild(del);
     ul.appendChild(li);
   }
 }
@@ -405,6 +523,20 @@ async function refreshPreview() {
   renderProjects();
 }
 
+function releasePreviewVideos() {
+  const root = $("previewGrid");
+  if (!root) return;
+  root.querySelectorAll("video").forEach((video) => {
+    try {
+      video.pause();
+    } catch (_) {
+      /* ignore */
+    }
+    video.removeAttribute("src");
+    video.load();
+  });
+}
+
 function renderPreview(p) {
   const root = $("previewGrid");
   const empty = $("previewEmpty");
@@ -420,15 +552,34 @@ function renderPreview(p) {
     const key = String(item.key || `${item.kind}-${item.rank}`);
     seen.add(key);
     let card = root.querySelector(`[data-key="${cssEscape(key)}"]`);
-    if (card) continue;
+    const portrait = item.portrait !== false && item.kind !== "highlight";
+    if (card) {
+      card.dataset.kind = item.kind || "";
+      const video = card.querySelector("video");
+      if (video && video.dataset.src !== item.src) {
+        try {
+          video.pause();
+        } catch (_) {
+          /* ignore */
+        }
+        video.className = portrait ? "portrait" : "landscape";
+        video.src = item.src;
+        video.dataset.src = item.src;
+        video.load();
+      }
+      const label = card.querySelector("span");
+      if (label) label.textContent = item.label || item.title || "";
+      continue;
+    }
     card = document.createElement("article");
     card.className = "preview-card";
     card.dataset.key = key;
-    const portrait = item.portrait !== false && item.kind !== "highlight";
+    card.dataset.kind = item.kind || "";
     card.innerHTML = `<video class="${portrait ? "portrait" : "landscape"}" controls preload="metadata" muted playsinline></video>
       <span>${esc(item.label || item.title || "")}</span>`;
     const video = card.querySelector("video");
     video.src = item.src;
+    video.dataset.src = item.src;
     video.addEventListener("play", () => {
       root.querySelectorAll("video").forEach((other) => {
         if (other !== video) {
@@ -712,6 +863,71 @@ function bindWebcam() {
   });
 }
 
+function confirmDeleteProject(p) {
+  const extra = $("confirmSchedule");
+  extra.hidden = true;
+  extra.innerHTML = "";
+  $("confirmOk").disabled = false;
+  $("confirmOk").textContent = "Удалить с диска";
+  $("confirmTitle").textContent = "Удалить проект с диска?";
+  $("confirmText").textContent =
+    `Папка output/${p.id}/ удалится целиком: исходник, распознавание, хайлайт, шортсы и черновики. На YouTube ничего не удалится.`;
+  $("confirmWarn").textContent =
+    "Место на диске освободится. Это нельзя отменить.";
+  state.pendingUpload = {
+    kind: "delete-project",
+    stream_id: p.id,
+    title: p.title || p.id,
+  };
+  $("confirmDlg").showModal();
+}
+
+async function confirmPrune() {
+  const extra = $("confirmSchedule");
+  extra.hidden = true;
+  extra.innerHTML = "";
+  const keep = Math.max(1, Math.min(200, Number($("ytKeepHighlights").value) || 10));
+  $("ytKeepHighlights").value = String(keep);
+  $("confirmOk").disabled = false;
+  $("confirmOk").textContent = "Удалить";
+  $("confirmTitle").textContent = "Удалить старые хайлайты?";
+  $("confirmWarn").textContent =
+    "Ролики удаляются с канала, не только из плейлиста. Шортсы не трогаем — только плейлист «Хайлайты».";
+  let plan;
+  try {
+    plan = await api(`/api/youtube/highlights?keep=${keep}`);
+  } catch (err) {
+    alert(err.message);
+    return;
+  }
+  if (!plan.ok) {
+    $("confirmText").textContent = plan.error || "Не удалось прочитать плейлист.";
+    $("confirmOk").disabled = true;
+    $("confirmDlg").showModal();
+    return;
+  }
+  const drop = plan.delete_videos || [];
+  $("confirmText").textContent =
+    `Плейлист «${plan.playlist_title || "Хайлайты"}»: ${plan.total || 0} роликов, оставить ${plan.keep}. ` +
+    (drop.length ? `Удалить ${drop.length}.` : "Удалять нечего.");
+  if (drop.length) {
+    extra.innerHTML =
+      `<table><thead><tr><th>ролик</th><th>дата</th></tr></thead><tbody>` +
+      drop
+        .map(
+          (row) =>
+            `<tr><td>${esc(row.title || row.id)}</td><td>${esc((row.published || "").slice(0, 10))}</td></tr>`
+        )
+        .join("") +
+      `</tbody></table>` +
+      `<p class="hint">${esc(plan.quota_note || "")}</p>`;
+    extra.hidden = false;
+  }
+  $("confirmOk").disabled = drop.length === 0;
+  state.pendingUpload = { kind: "prune", keep };
+  $("confirmDlg").showModal();
+}
+
 async function confirmUpload(target) {
   if (!state.selected) return;
   const extra = $("confirmSchedule");
@@ -803,6 +1019,9 @@ function bind() {
   $("btnRefresh").addEventListener("click", refreshAll);
   $("btnNew").addEventListener("click", newHighlight);
   $("btnHome").addEventListener("click", newHighlight);
+  $("btnQuit").addEventListener("click", () => {
+    shutdownUi().catch((err) => alert(err.message));
+  });
   $("btnRun").addEventListener("click", async () => {
     try {
       await startJob("/api/jobs/run", runBody());
@@ -855,6 +1074,7 @@ function bind() {
         highlight_id: $("shortHighlightId").value || null,
         selected_ranks: Array.from(state.shortPicks).sort((a, b) => a - b),
         video_encoder: videoEncoder(),
+        asr_engine: asrEngine(),
       });
     } catch (err) {
       alert(err.message);
@@ -923,10 +1143,42 @@ function bind() {
   $("btnUploadHl").addEventListener("click", () => confirmUpload("highlight"));
   $("btnUploadShort").addEventListener("click", () => confirmUpload("short"));
   $("btnUploadShortCap").addEventListener("click", () => confirmUpload("short_captions"));
+  $("btnYtPrune").addEventListener("click", () => {
+    confirmPrune().catch((err) => alert(err.message));
+  });
   $("confirmDlg").addEventListener("close", async () => {
     const pending = state.pendingUpload;
     state.pendingUpload = null;
-    if ($("confirmDlg").returnValue !== "ok" || !pending || !state.selected) return;
+    if ($("confirmDlg").returnValue !== "ok" || !pending) return;
+    if (pending.kind === "prune") {
+      try {
+        await startJob("/api/jobs/yt-prune", { confirmed: true, keep: pending.keep });
+      } catch (err) {
+        alert(err.message);
+      }
+      return;
+    }
+    if (pending.kind === "delete-project") {
+      try {
+        releasePreviewVideos();
+        const webcam = $("webcamImg");
+        if (webcam) {
+          webcam.removeAttribute("src");
+          webcam.hidden = true;
+        }
+        await api(`/api/projects/${encodeURIComponent(pending.stream_id)}?confirmed=true`, {
+          method: "DELETE",
+        });
+        if (state.selected && state.selected.id === pending.stream_id) {
+          newHighlight();
+        }
+        await loadProjects();
+      } catch (err) {
+        alert(err.message);
+      }
+      return;
+    }
+    if (!state.selected) return;
     const target = pending.target || pending;
     try {
       const body = {

@@ -12,6 +12,24 @@ _TC_HEAD = re.compile(
     re.I,
 )
 _TC_LINE = re.compile(r"^\d{1,2}:\d{2}(?::\d{2})?\s*[—–\-]")
+_STREAM_DATE_LINE = re.compile(
+    r"^стрим\s+от\s+\d{1,2}(\.\d{1,2}\.\d{2,4}|\s+[а-яё]+(?:\s+\d{4})?)\.?\s*$",
+    re.I,
+)
+_MONTHS_RU = (
+    "января",
+    "февраля",
+    "марта",
+    "апреля",
+    "мая",
+    "июня",
+    "июля",
+    "августа",
+    "сентября",
+    "октября",
+    "ноября",
+    "декабря",
+)
 _KIND_TITLE = {
     "greeting": "Приветствие",
     "farewell": "Прощание",
@@ -62,8 +80,12 @@ def apply_real_chapters(
     intro_sec: float,
     bridge_sec: float,
     credits_sec: float = 0.0,
+    stream_date: str = "",
 ) -> str:
-    prose = capitalize_text(strip_timecode_block(description))
+    prose = strip_stream_date_lines(
+        capitalize_text(strip_timecode_block(description))
+    )
+    date_line = format_stream_date_line(stream_date)
     block = format_timecode_blocks(
         clips,
         video_id=video_id,
@@ -71,11 +93,29 @@ def apply_real_chapters(
         bridge_sec=bridge_sec,
         credits_sec=credits_sec,
     )
-    if not block:
-        return prose
-    if prose:
-        return prose.rstrip() + "\n\n" + block
-    return block
+    parts = [p for p in (prose, date_line, block) if p]
+    return "\n\n".join(parts)
+
+
+def format_stream_date_line(upload_date: str) -> str:
+    """YYYYMMDD → 'Стрим от 28 августа 2026'."""
+    ymd = "".join(ch for ch in (upload_date or "") if ch.isdigit())
+    if len(ymd) < 8:
+        return ""
+    year, month, day = int(ymd[:4]), int(ymd[4:6]), int(ymd[6:8])
+    if not (1 <= month <= 12 and 1 <= day <= 31 and year >= 2005):
+        return ""
+    return f"Стрим от {day} {_MONTHS_RU[month - 1]} {year}"
+
+
+def strip_stream_date_lines(text: str) -> str:
+    lines = (text or "").replace("\r\n", "\n").split("\n")
+    kept = [line for line in lines if not _STREAM_DATE_LINE.match(line.strip())]
+    while kept and not kept[-1].strip():
+        kept.pop()
+    while kept and not kept[0].strip():
+        kept.pop(0)
+    return "\n".join(kept).strip()
 
 
 def strip_timecode_block(text: str) -> str:
@@ -197,20 +237,13 @@ def _chapter_and_stream_lines(
     )
     hl: list[str] = []
     stream: list[str] = []
+    last_stream_label = ""
     for ch in chapters:
         hl.append(f"{format_ts_short(ch.t)} — {ch.title}")
-        if ch.extras:
-            points = list(ch.extras)
-        elif ch.stream is not None:
-            points = [(ch.title, ch.stream)]
-        else:
-            points = []
-        seen: set[tuple[str, int]] = set()
-        for label, src in points:
-            key = (label, int(src))
-            if key in seen:
+        for label, src in _stream_points(ch):
+            if last_stream_label and _norm_title(label) == last_stream_label:
                 continue
-            seen.add(key)
+            last_stream_label = _norm_title(label)
             line = capitalize_line(label)
             if video_id:
                 line += f"  {youtube_t_url(video_id, src)}"
@@ -255,7 +288,7 @@ def build_chapters(
     flush_hooks()
     if credits_sec > 0.4:
         raw.append(Chapter(t, "Титры чата"))
-    return _merge_short(raw)
+    return _merge_same_titles(_merge_short(raw))
 
 
 def _merge_short(chapters: list[Chapter]) -> list[Chapter]:
@@ -277,6 +310,49 @@ def _merge_short(chapters: list[Chapter]) -> list[Chapter]:
     if out[0].t != 0:
         out[0].t = 0.0
     return out
+
+
+def _merge_same_titles(chapters: list[Chapter]) -> list[Chapter]:
+    """Collapse consecutive chapters that share a title after a silence split."""
+    if not chapters:
+        return chapters
+    out = [chapters[0]]
+    for ch in chapters[1:]:
+        prev = out[-1]
+        if _norm_title(prev.title) != _norm_title(ch.title):
+            out.append(ch)
+            continue
+        if prev.stream is None:
+            prev.stream = ch.stream
+        for label, src in ch.extras:
+            if _norm_title(label) == _norm_title(prev.title):
+                continue
+            prev.extras.append((label, src))
+    return out
+
+
+def _stream_points(ch: Chapter) -> list[tuple[str, float]]:
+    points: list[tuple[str, float]] = []
+    seen: set[tuple[str, int]] = set()
+
+    def add(label: str, src: float) -> None:
+        key = (_norm_title(label), int(src))
+        if key in seen:
+            return
+        if points and _norm_title(label) == _norm_title(points[-1][0]):
+            return
+        seen.add(key)
+        points.append((label, src))
+
+    if ch.stream is not None:
+        add(ch.title, ch.stream)
+    for label, src in ch.extras:
+        add(label, src)
+    return points
+
+
+def _norm_title(title: str) -> str:
+    return (title or "").strip().casefold()
 
 
 def _clip_title(clip: HighlightClip) -> str:

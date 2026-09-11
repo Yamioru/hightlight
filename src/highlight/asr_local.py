@@ -1,19 +1,26 @@
 from __future__ import annotations
 
 import json
+import os
+import time
 from pathlib import Path
-from typing import Callable
+from typing import Any, Callable
 
 from highlight.config import (
     ASR_CHUNK_OVERLAP,
     ASR_CHUNK_SEC,
     ASR_COMPUTE_TYPE,
     ASR_DEVICE_DEFAULT,
+    ASR_ENGINE_DEFAULT,
     EVENT_ALIAS,
     EVENT_LABELS,
     EVENT_SCORE_THRESHOLD,
+    GIGAAM_CHUNK_SEC,
     WHISPER_MODEL_DEFAULT,
+    current_asr_engine,
+    parse_asr_engine,
     run_cmd,
+    which_ffmpeg,
     which_ffprobe,
     write_json,
 )
@@ -24,6 +31,10 @@ from highlight.transcript import assign_streamer_roles, cues_to_utterances
 ProgressCb = Callable[[str], None] | None
 
 
+def _whisper_cpu_threads() -> int:
+    return max(1, os.cpu_count() or 4)
+
+
 def transcribe_local(
     wav_path: Path,
     cache_dir: Path,
@@ -31,20 +42,30 @@ def transcribe_local(
     model_size: str = WHISPER_MODEL_DEFAULT,
     device: str = ASR_DEVICE_DEFAULT,
     compute_type: str = ASR_COMPUTE_TYPE,
+    engine: str = ASR_ENGINE_DEFAULT,
     on_progress: ProgressCb = None,
 ) -> list:
-    """faster-whisper + diarize + PANNs → enriched Utterance list."""
+    """Local ASR (Whisper или GigaAM) + diarize + PANNs → Utterance list."""
     cache_dir.mkdir(parents=True, exist_ok=True)
     duration = _audio_duration(wav_path)
-    cues = _whisper_cues(
-        wav_path,
-        cache_dir / "whisper",
-        duration=duration,
-        model_size=model_size,
-        device=device,
-        compute_type=compute_type,
-        on_progress=on_progress,
-    )
+    engine = parse_asr_engine(engine)
+    if engine == "gigaam":
+        cues = _gigaam_cues(
+            wav_path,
+            cache_dir / "gigaam",
+            duration=duration,
+            on_progress=on_progress,
+        )
+    else:
+        cues = _whisper_cues(
+            wav_path,
+            cache_dir / "whisper",
+            duration=duration,
+            model_size=model_size,
+            device=device,
+            compute_type=compute_type,
+            on_progress=on_progress,
+        )
     speakers = _diarize_segments(wav_path, cache_dir / "diarize.json", on_progress=on_progress)
     events = _panns_events(
         wav_path,
@@ -59,6 +80,7 @@ def transcribe_local(
     utterances = cues_to_utterances(cues)
     utterances = assign_streamer_roles(utterances)
     write_json(cache_dir / "utterances_local.json", [_utt_dict(u) for u in utterances])
+    write_json(cache_dir / f"utterances_{engine}.json", [_utt_dict(u) for u in utterances])
     if on_progress:
         on_progress(f"локальный ASR готов: {len(utterances)} реплик")
     return utterances
@@ -107,6 +129,78 @@ def _audio_duration(path: Path) -> float:
         return 0.0
 
 
+def _gigaam_cues(
+    wav_path: Path,
+    cache_dir: Path,
+    *,
+    duration: float,
+    on_progress: ProgressCb,
+) -> list[Cue]:
+    from highlight.asr_engines import transcribe_gigaam_file
+    from highlight.config import check_cancelled
+
+    cache_dir.mkdir(parents=True, exist_ok=True)
+    chunks: list[tuple[float, float]] = []
+    t = 0.0
+    while t < duration:
+        end = min(duration, t + GIGAAM_CHUNK_SEC)
+        chunks.append((t, end))
+        if end >= duration:
+            break
+        t = end
+    all_cues: list[Cue] = []
+    for idx, (start, end) in enumerate(chunks):
+        check_cancelled()
+        chunk_json = cache_dir / f"chunk_{idx:04d}.json"
+        if chunk_json.exists():
+            payload = json.loads(chunk_json.read_text(encoding="utf-8"))
+            all_cues.extend(_cues_from_whisper_payload(payload, start))
+            if on_progress:
+                on_progress(f"gigaam кэш {idx + 1}/{len(chunks)}")
+            continue
+        if on_progress:
+            on_progress(
+                f"gigaam {idx + 1}/{len(chunks)} ({start / 60:.1f}–{end / 60:.1f} мин)"
+            )
+        chunk_wav = cache_dir / f"chunk_{idx:04d}.wav"
+        if not chunk_wav.exists() or chunk_wav.stat().st_size < 1000:
+            run_cmd(
+                [
+                    which_ffmpeg(),
+                    "-y",
+                    "-ss",
+                    f"{start:.3f}",
+                    "-t",
+                    f"{max(0.5, end - start):.3f}",
+                    "-i",
+                    str(wav_path),
+                    "-ac",
+                    "1",
+                    "-ar",
+                    "16000",
+                    str(chunk_wav),
+                ],
+                capture=True,
+            )
+        text = transcribe_gigaam_file(
+            chunk_wav,
+            on_progress=on_progress if idx == 0 else None,
+        )
+        payload = {
+            "segments": [
+                {
+                    "start": 0.0,
+                    "end": max(0.5, end - start),
+                    "text": text,
+                }
+            ]
+        }
+        write_json(chunk_json, payload)
+        all_cues.extend(_cues_from_whisper_payload(payload, start))
+    all_cues.sort(key=lambda c: c.start)
+    return all_cues
+
+
 def _whisper_cues(
     wav_path: Path,
     cache_dir: Path,
@@ -146,14 +240,22 @@ def _whisper_cues(
                 on_progress(f"whisper кэш {idx + 1}/{len(chunks)}")
             continue
         if model is None:
-            if on_progress:
-                on_progress(f"загрузка Whisper {model_size} ({device})…")
-            try:
-                model = WhisperModel(model_size, device=device, compute_type=compute_type)
-            except Exception:
-                if on_progress:
-                    on_progress("CUDA недоступна — Whisper на CPU (медленно)")
-                model = WhisperModel(model_size, device="cpu", compute_type="int8")
+            had = _WORD_MODEL is not None and _WORD_MODEL_KEY == (
+                model_size,
+                device,
+                compute_type,
+            )
+            if on_progress and not had:
+                on_progress(
+                    f"загрузка Whisper {model_size} ({device}, CPU×{_whisper_cpu_threads()})…"
+                )
+            model = _load_word_model(
+                model_size, device, compute_type, on_progress=None
+            )
+            if model is None:
+                raise RuntimeError("Не удалось загрузить Whisper.")
+            if on_progress and had:
+                on_progress(f"Whisper {model_size} уже в памяти")
         if on_progress:
             on_progress(f"whisper {idx + 1}/{len(chunks)} ({start / 60:.1f}–{end / 60:.1f} мин)")
         from highlight.config import which_ffmpeg
@@ -178,27 +280,56 @@ def _whisper_cues(
                 ],
                 capture=True,
             )
-        segments, _info = model.transcribe(
+        payload_segs = _whisper_segment_payloads(
+            model,
             str(chunk_wav),
-            language="ru",
-            vad_filter=True,
-            word_timestamps=False,
-            condition_on_previous_text=False,
+            on_progress=on_progress,
         )
-        payload_segs = []
+        payload = {"segments": payload_segs}
+        write_json(chunk_json, payload)
+        all_cues.extend(_cues_from_whisper_payload(payload, start))
+    all_cues.sort(key=lambda c: c.start)
+    return all_cues
+
+
+def _vad_unavailable(exc: BaseException) -> bool:
+    text = str(exc).lower()
+    return "onnxruntime" in text or "vad filter" in text or "_array_api" in text
+
+
+def _whisper_segment_payloads(
+    model: Any,
+    wav: str,
+    *,
+    on_progress: ProgressCb,
+) -> list[dict[str, Any]]:
+    kwargs = {
+        "language": "ru",
+        "word_timestamps": False,
+        "condition_on_previous_text": False,
+    }
+
+    def _collect(vad: bool) -> list[dict[str, Any]]:
+        segments, _info = model.transcribe(wav, vad_filter=vad, **kwargs)
+        out: list[dict[str, Any]] = []
         for seg in segments:
-            payload_segs.append(
+            out.append(
                 {
                     "start": float(seg.start),
                     "end": float(seg.end),
                     "text": (seg.text or "").strip(),
                 }
             )
-        payload = {"segments": payload_segs}
-        write_json(chunk_json, payload)
-        all_cues.extend(_cues_from_whisper_payload(payload, start))
-    all_cues.sort(key=lambda c: c.start)
-    return all_cues
+        return out
+
+    try:
+        return _collect(True)
+    except Exception as exc:
+        if not _vad_unavailable(exc):
+            raise
+        if on_progress:
+            on_progress("Silero VAD недоступен (NumPy/onnxruntime) — Whisper без фильтра")
+        return _collect(False)
 
 
 def _cues_from_whisper_payload(payload: dict, offset: float) -> list[Cue]:
@@ -412,6 +543,34 @@ def _attach_events(cues: list[Cue], events: list[tuple[float, float, str]]) -> l
 
 _WORD_MODEL = None
 _WORD_MODEL_KEY: tuple[str, str, str] | None = None
+_WORD_CACHE: list[tuple[str, float, float, tuple[str, ...], list[dict]]] = []
+_WORD_CACHE_LIMIT = 64
+_WAV_MEM: tuple[str, float, Any] | None = None
+_COVER_SLOP = 0.12
+_DELTA_MAX_SEC = 12.0
+_DELTA_OVERLAP_SEC = 1.0
+_GIGAAM_SHORT_SEC = 24.5
+
+
+def warmup_word_model(
+    *,
+    wav_path: Path | None = None,
+    model_size: str = WHISPER_MODEL_DEFAULT,
+    device: str = ASR_DEVICE_DEFAULT,
+    compute_type: str = ASR_COMPUTE_TYPE,
+    engine: str | None = None,
+    on_progress: ProgressCb = None,
+) -> None:
+    """Load the selected ASR (and audio.wav) once so later windows do not pay startup."""
+    name = parse_asr_engine(engine) if engine else current_asr_engine()
+    if name == "gigaam":
+        from highlight.asr_engines import cached_gigaam_model
+
+        cached_gigaam_model(on_progress=on_progress)
+    else:
+        _load_word_model(model_size, device, compute_type, on_progress=on_progress)
+    if wav_path is not None and wav_path.is_file():
+        _wav_samples(wav_path, on_progress=on_progress)
 
 
 def transcribe_window_words(
@@ -422,13 +581,351 @@ def transcribe_window_words(
     model_size: str = WHISPER_MODEL_DEFAULT,
     device: str = ASR_DEVICE_DEFAULT,
     compute_type: str = ASR_COMPUTE_TYPE,
+    engine: str | None = None,
+    on_progress: ProgressCb = None,
 ) -> list[dict]:
     """Word timestamps for a short window, as absolute times on wav_path."""
     t0 = max(0.0, float(t0))
     t1 = max(t0 + 0.35, float(t1))
-    model = _load_word_model(model_size, device, compute_type)
+    name = parse_asr_engine(engine) if engine else current_asr_engine()
+    key = (name, model_size, device, compute_type)
+    path_key = str(wav_path.resolve()) if wav_path.exists() else str(wav_path)
+    hit = _cache_lookup(path_key, t0, t1, key)
+    if hit is not None:
+        return hit
+    if name == "gigaam":
+        from highlight.asr_engines import cached_gigaam_model
+
+        model = cached_gigaam_model(on_progress=None)
+        infer = _infer_gigaam_window_words
+        label = "GigaAM"
+    else:
+        model = _load_word_model(model_size, device, compute_type, on_progress=on_progress)
+        infer = _infer_window_words
+        label = "Whisper"
     if model is None:
         return []
+    delta_src = _cache_extend_base(path_key, t0, t1, key)
+    started = time.perf_counter()
+    if delta_src is not None:
+        dt0, dt1, base = delta_src
+        extra = infer(model, wav_path, dt0, dt1)
+        if extra:
+            words = _merge_window_words(base, extra)
+        else:
+            words = infer(model, wav_path, t0, t1)
+    else:
+        words = infer(model, wav_path, t0, t1)
+    elapsed = time.perf_counter() - started
+    if on_progress:
+        from highlight.config import format_ts_short
+
+        on_progress(
+            f"{label} окна {format_ts_short(t0)}–{format_ts_short(t1)} {elapsed:.1f}с"
+        )
+    _cache_store(path_key, t0, t1, key, words)
+    return words
+
+
+def words_in_window(
+    words: list[dict], t0: float, t1: float
+) -> list[dict]:
+    return [
+        w
+        for w in words
+        if float(w.get("end") or 0) > t0 - 0.02
+        and float(w.get("start") or 0) < t1 + 0.02
+    ]
+
+
+def _cache_lookup(
+    path_key: str,
+    t0: float,
+    t1: float,
+    key: tuple[str, ...],
+) -> list[dict] | None:
+    for p, a, b, k, words in reversed(_WORD_CACHE):
+        if p != path_key or k != key:
+            continue
+        if abs(a - t0) <= 0.04 and abs(b - t1) <= 0.04:
+            return list(words)
+        if a <= t0 + _COVER_SLOP and b >= t1 - _COVER_SLOP:
+            return words_in_window(words, t0, t1)
+    return None
+
+
+def _cache_extend_base(
+    path_key: str,
+    t0: float,
+    t1: float,
+    key: tuple[str, ...],
+) -> tuple[float, float, list[dict]] | None:
+    """If a cached window almost covers the request, infer only the new edge."""
+    best: tuple[float, float, list[dict], float] | None = None
+    for p, a, b, k, words in reversed(_WORD_CACHE):
+        if p != path_key or k != key:
+            continue
+        overlap = min(b, t1) - max(a, t0)
+        if overlap < (t1 - t0) * 0.55:
+            continue
+        extra_left = max(0.0, a - t0)
+        extra_right = max(0.0, t1 - b)
+        extra = extra_left + extra_right
+        if extra <= 0.08 or extra > _DELTA_MAX_SEC:
+            continue
+        if extra_left > 0.08 and extra_right > 0.08:
+            continue
+        if best is None or extra < best[3]:
+            best = (a, b, words, extra)
+    if best is None:
+        return None
+    a, b, words, _extra = best
+    if t0 < a - 0.08:
+        return max(0.0, t0), min(t1, a + _DELTA_OVERLAP_SEC), list(words)
+    if t1 > b + 0.08:
+        return max(t0, b - _DELTA_OVERLAP_SEC), t1, list(words)
+    return None
+
+
+def _merge_window_words(base: list[dict], extra: list[dict]) -> list[dict]:
+    if not extra:
+        return list(base)
+    extra_start = min(float(w.get("start") or 0) for w in extra)
+    extra_end = max(float(w.get("end") or 0) for w in extra)
+    kept = [
+        w
+        for w in base
+        if float(w.get("end") or 0) <= extra_start + 0.08
+        or float(w.get("start") or 0) >= extra_end - 0.08
+    ]
+    merged = kept + list(extra)
+    merged.sort(key=lambda w: (float(w.get("start") or 0), float(w.get("end") or 0)))
+    return merged
+
+
+def _cache_store(
+    path_key: str,
+    t0: float,
+    t1: float,
+    key: tuple[str, ...],
+    words: list[dict],
+) -> None:
+    _WORD_CACHE.append((path_key, t0, t1, key, list(words)))
+    overflow = len(_WORD_CACHE) - _WORD_CACHE_LIMIT
+    if overflow > 0:
+        del _WORD_CACHE[:overflow]
+
+
+def _wav_samples(wav_path: Path, *, on_progress: ProgressCb = None) -> Any | None:
+    global _WAV_MEM
+    try:
+        st = wav_path.stat()
+    except OSError:
+        return None
+    path_key = str(wav_path.resolve())
+    if (
+        _WAV_MEM is not None
+        and _WAV_MEM[0] == path_key
+        and abs(_WAV_MEM[1] - st.st_mtime) < 0.01
+    ):
+        return _WAV_MEM[2]
+    if on_progress:
+        on_progress("читаю audio.wav в память…")
+    started = time.perf_counter()
+    audio = None
+    try:
+        from faster_whisper.audio import decode_audio
+
+        audio = decode_audio(str(wav_path), sampling_rate=16000)
+    except Exception:
+        audio = None
+    if audio is None:
+        return None
+    _WAV_MEM = (path_key, st.st_mtime, audio)
+    if on_progress:
+        on_progress(f"audio.wav в памяти {time.perf_counter() - started:.1f}с")
+    return audio
+
+
+def _infer_gigaam_window_words(model: Any, wav_path: Path, t0: float, t1: float) -> list[dict]:
+    audio = _wav_samples(wav_path)
+    if audio is not None:
+        try:
+            i0 = max(0, int(t0 * 16000))
+            i1 = min(len(audio), max(i0 + 1, int(t1 * 16000)))
+            chunk = audio[i0:i1]
+            if getattr(chunk, "size", 0) < 400:
+                return []
+            return _gigaam_words_from_samples(model, chunk, t0, t1)
+        except Exception:
+            pass
+    return _gigaam_words_from_ffmpeg(model, wav_path, t0, t1)
+
+
+def _gigaam_words_from_samples(model: Any, audio: Any, t0: float, t1: float) -> list[dict]:
+    import os
+    import tempfile
+
+    import numpy as np
+    import soundfile as sf
+
+    samples = np.asarray(audio, dtype=np.float32)
+    if samples.ndim > 1:
+        samples = samples.reshape(-1)
+    if samples.size < 400:
+        return []
+    fd, name = tempfile.mkstemp(suffix=".wav")
+    os.close(fd)
+    tmp = Path(name)
+    try:
+        sf.write(str(tmp), samples, 16000)
+        return _gigaam_words_from_file(model, tmp, t0, t1)
+    finally:
+        try:
+            tmp.unlink(missing_ok=True)
+        except OSError:
+            pass
+
+
+def _gigaam_words_from_ffmpeg(model: Any, wav_path: Path, t0: float, t1: float) -> list[dict]:
+    import os
+    import tempfile
+
+    fd, name = tempfile.mkstemp(suffix=".wav")
+    os.close(fd)
+    tmp = Path(name)
+    try:
+        run_cmd(
+            [
+                which_ffmpeg(),
+                "-y",
+                "-ss",
+                f"{t0:.3f}",
+                "-t",
+                f"{max(0.35, t1 - t0):.3f}",
+                "-i",
+                str(wav_path),
+                "-ac",
+                "1",
+                "-ar",
+                "16000",
+                str(tmp),
+            ],
+            capture=True,
+            check=False,
+        )
+        if not tmp.exists() or tmp.stat().st_size < 400:
+            return []
+        return _gigaam_words_from_file(model, tmp, t0, t1)
+    except Exception:
+        return []
+    finally:
+        try:
+            tmp.unlink(missing_ok=True)
+        except OSError:
+            pass
+
+
+def _gigaam_words_from_file(model: Any, wav_file: Path, t0: float, t1: float) -> list[dict]:
+    span = max(0.35, t1 - t0)
+    path = str(wav_file)
+    longform = span > _GIGAAM_SHORT_SEC and hasattr(model, "transcribe_longform")
+    try:
+        raw = _gigaam_call_transcribe(model, path, longform=longform)
+    except ValueError:
+        if longform or not hasattr(model, "transcribe_longform"):
+            raise
+        raw = _gigaam_call_transcribe(model, path, longform=True)
+    return _gigaam_result_to_words(raw, t0, t1)
+
+
+def _gigaam_call_transcribe(model: Any, path: str, *, longform: bool) -> Any:
+    fn = model.transcribe_longform if longform else model.transcribe
+    try:
+        return fn(path, word_timestamps=True)
+    except TypeError:
+        return fn(path)
+
+
+def _gigaam_result_to_words(raw: Any, t0: float, t1: float) -> list[dict]:
+    from highlight.asr_engines import _coerce_transcript
+
+    out: list[dict] = []
+    items = getattr(raw, "words", None)
+    if items:
+        out.extend(_offset_word_items(items, t0))
+    else:
+        for seg in getattr(raw, "segments", None) or []:
+            out.extend(_offset_word_items(getattr(seg, "words", None) or [], t0))
+    if out:
+        return out
+    text = _coerce_transcript(raw)
+    if text:
+        return [{"start": t0, "end": max(t0 + 0.05, t1), "text": text}]
+    return []
+
+
+def _offset_word_items(items: Any, t0: float) -> list[dict]:
+    words: list[dict] = []
+    for item in items or []:
+        if isinstance(item, dict):
+            ws = float(item.get("start") or 0.0) + t0
+            we = float(item.get("end") or ws) + t0
+            text = str(item.get("text") or item.get("word") or "").strip()
+        else:
+            ws = float(getattr(item, "start", 0) or 0) + t0
+            we = float(getattr(item, "end", 0) or ws) + t0
+            text = str(
+                getattr(item, "text", None) or getattr(item, "word", "") or ""
+            ).strip()
+        if not text:
+            continue
+        if we <= ws:
+            we = ws + 0.05
+        words.append({"start": ws, "end": we, "text": text})
+    return words
+
+
+def _infer_window_words(model: Any, wav_path: Path, t0: float, t1: float) -> list[dict]:
+    audio = _wav_samples(wav_path)
+    if audio is not None:
+        try:
+            i0 = max(0, int(t0 * 16000))
+            i1 = min(len(audio), max(i0 + 1, int(t1 * 16000)))
+            chunk = audio[i0:i1]
+            if getattr(chunk, "size", 0) < 400:
+                return []
+            return _words_from_transcribe(model, chunk, t0)
+        except Exception:
+            pass
+    return _infer_window_words_ffmpeg(model, wav_path, t0, t1)
+
+
+def _words_from_transcribe(model: Any, audio: Any, t0: float) -> list[dict]:
+    segments, _info = model.transcribe(
+        audio,
+        language="ru",
+        vad_filter=False,
+        word_timestamps=True,
+        condition_on_previous_text=False,
+    )
+    words: list[dict] = []
+    for seg in segments:
+        for item in getattr(seg, "words", None) or []:
+            ws = float(getattr(item, "start", 0) or 0) + t0
+            we = float(getattr(item, "end", 0) or ws) + t0
+            text = str(
+                getattr(item, "word", None) or getattr(item, "text", "") or ""
+            ).strip()
+            if not text:
+                continue
+            if we <= ws:
+                we = ws + 0.05
+            words.append({"start": ws, "end": we, "text": text})
+    return words
+
+
+def _infer_window_words_ffmpeg(model: Any, wav_path: Path, t0: float, t1: float) -> list[dict]:
     import os
     import tempfile
 
@@ -459,27 +956,7 @@ def transcribe_window_words(
         )
         if not tmp_path.exists() or tmp_path.stat().st_size < 400:
             return []
-        segments, _info = model.transcribe(
-            str(tmp_path),
-            language="ru",
-            vad_filter=False,
-            word_timestamps=True,
-            condition_on_previous_text=False,
-        )
-        words: list[dict] = []
-        for seg in segments:
-            for item in getattr(seg, "words", None) or []:
-                ws = float(getattr(item, "start", 0) or 0) + t0
-                we = float(getattr(item, "end", 0) or ws) + t0
-                text = str(
-                    getattr(item, "word", None) or getattr(item, "text", "") or ""
-                ).strip()
-                if not text:
-                    continue
-                if we <= ws:
-                    we = ws + 0.05
-                words.append({"start": ws, "end": we, "text": text})
-        return words
+        return _words_from_transcribe(model, str(tmp_path), t0)
     except Exception:
         return []
     finally:
@@ -489,7 +966,13 @@ def transcribe_window_words(
             pass
 
 
-def _load_word_model(model_size: str, device: str, compute_type: str):
+def _load_word_model(
+    model_size: str,
+    device: str,
+    compute_type: str,
+    *,
+    on_progress: ProgressCb = None,
+):
     global _WORD_MODEL, _WORD_MODEL_KEY
     key = (model_size, device, compute_type)
     if _WORD_MODEL is not None and _WORD_MODEL_KEY == key:
@@ -498,16 +981,38 @@ def _load_word_model(model_size: str, device: str, compute_type: str):
         from faster_whisper import WhisperModel
     except ImportError:
         return None
+    threads = _whisper_cpu_threads()
+    if on_progress:
+        on_progress(
+            f"загрузка Whisper {model_size} ({device}, CPU×{threads}) в память…"
+        )
+    started = time.perf_counter()
     try:
-        _WORD_MODEL = WhisperModel(model_size, device=device, compute_type=compute_type)
+        _WORD_MODEL = WhisperModel(
+            model_size,
+            device=device,
+            compute_type=compute_type,
+            cpu_threads=threads,
+        )
     except Exception:
         try:
-            _WORD_MODEL = WhisperModel(model_size, device="cpu", compute_type="int8")
+            if on_progress:
+                on_progress("CUDA недоступна — Whisper на CPU (медленно)")
+            _WORD_MODEL = WhisperModel(
+                model_size,
+                device="cpu",
+                compute_type="int8",
+                cpu_threads=threads,
+            )
             key = (model_size, "cpu", "int8")
         except Exception:
             _WORD_MODEL = None
             _WORD_MODEL_KEY = None
             return None
     _WORD_MODEL_KEY = key
+    if on_progress:
+        on_progress(
+            f"Whisper {model_size} готов {time.perf_counter() - started:.1f}с — дальше без перезагрузки"
+        )
     return _WORD_MODEL
 

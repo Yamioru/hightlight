@@ -7,7 +7,7 @@ from typing import Any, Callable
 from googleapiclient.errors import HttpError
 from googleapiclient.http import MediaFileUpload
 
-from highlight.config import fit_youtube_tags, load_youtube_tags, resolve_upload_category, resolve_upload_tags
+from highlight.config import fit_youtube_tags, load_youtube_tags, resolve_upload_category, resolve_upload_tags, youtube_snippet_language
 from highlight.yt_localize import (
     parse_title_file,
     upload_thumbnail,
@@ -19,6 +19,8 @@ ProgressCb = Callable[[str], None] | None
 _GAMING_CATEGORY = "20"
 _PRIVACY = frozenset({"unlisted", "private", "public"})
 _HIGHLIGHT_PLAYLIST_NAMES = frozenset({"хайлайты", "highlights"})
+HIGHLIGHT_KEEP_DEFAULT = 10
+_YT_DELETE_QUOTA = 50
 
 
 def channel_me(*, force_login: bool = False) -> dict[str, Any]:
@@ -90,13 +92,14 @@ def list_my_uploads(*, max_results: int = 25, force_login: bool = False) -> list
     return out
 
 
-def add_to_highlights_playlist(
-    video_id: str,
+def _playlist_title(item: dict[str, Any]) -> str:
+    return str((item.get("snippet") or {}).get("title") or "").strip()
+
+
+def find_highlights_playlist(
     *,
     force_login: bool = False,
-    on_progress: ProgressCb = None,
 ) -> dict[str, str]:
-    """Add a video once to the channel's Highlights playlist."""
     yt = youtube_service(force_login=force_login)
     playlists: list[dict[str, Any]] = []
     page_token: str | None = None
@@ -118,25 +121,166 @@ def add_to_highlights_playlist(
                 break
     except HttpError as exc:
         raise RuntimeError(f"YouTube playlists.list: {exc}") from exc
-
-    def _title(item: dict[str, Any]) -> str:
-        return str((item.get("snippet") or {}).get("title") or "").strip()
-
     exact = [
-        item for item in playlists if _title(item).casefold() in _HIGHLIGHT_PLAYLIST_NAMES
+        item
+        for item in playlists
+        if _playlist_title(item).casefold() in _HIGHLIGHT_PLAYLIST_NAMES
     ]
-    fuzzy = [item for item in playlists if "хайлайт" in _title(item).casefold()]
-    chosen = (exact or fuzzy or (playlists if len(playlists) == 1 else []))
+    fuzzy = [item for item in playlists if "хайлайт" in _playlist_title(item).casefold()]
+    chosen = exact or fuzzy or (playlists if len(playlists) == 1 else [])
     if not chosen:
-        names = ", ".join(_title(item) for item in playlists[:8]) or "нет плейлистов"
+        names = ", ".join(_playlist_title(item) for item in playlists[:8]) or "нет плейлистов"
         raise RuntimeError(
             f"Не нашёл единственный плейлист «Хайлайты» (доступны: {names})."
         )
     playlist = chosen[0]
     playlist_id = str(playlist.get("id") or "")
-    playlist_title = _title(playlist)
+    playlist_title = _playlist_title(playlist)
     if not playlist_id:
         raise RuntimeError("YouTube не вернул id плейлиста «Хайлайты».")
+    return {"id": playlist_id, "title": playlist_title}
+
+
+def _highlight_item_row(item: dict[str, Any]) -> dict[str, str] | None:
+    sn = item.get("snippet") or {}
+    details = item.get("contentDetails") or {}
+    vid = str(details.get("videoId") or "")
+    if not vid:
+        vid = str((sn.get("resourceId") or {}).get("videoId") or "")
+    if not vid:
+        return None
+    title = str(sn.get("title") or "").strip()
+    if title.casefold() in {"deleted video", "private video"}:
+        return None
+    published = str(details.get("videoPublishedAt") or sn.get("publishedAt") or "")
+    return {"id": vid, "title": title, "published": published}
+
+
+def list_highlight_videos(*, force_login: bool = False) -> dict[str, Any]:
+    """All videos currently in the channel's Highlights playlist."""
+    found = find_highlights_playlist(force_login=force_login)
+    yt = youtube_service(force_login=False)
+    items: list[dict[str, str]] = []
+    page_token: str | None = None
+    try:
+        while True:
+            response = (
+                yt.playlistItems()
+                .list(
+                    part="snippet,contentDetails",
+                    playlistId=found["id"],
+                    maxResults=50,
+                    pageToken=page_token,
+                )
+                .execute()
+            )
+            for raw in response.get("items") or []:
+                row = _highlight_item_row(raw)
+                if row is not None:
+                    items.append(row)
+            page_token = str(response.get("nextPageToken") or "") or None
+            if not page_token:
+                break
+    except HttpError as exc:
+        raise RuntimeError(f"YouTube playlistItems.list: {exc}") from exc
+    return {
+        "playlist_id": found["id"],
+        "playlist_title": found["title"],
+        "videos": items,
+    }
+
+
+def plan_highlight_prune(
+    videos: list[dict[str, str]],
+    keep: int = HIGHLIGHT_KEEP_DEFAULT,
+) -> dict[str, Any]:
+    """Keep the newest `keep` highlights; the rest are deletion candidates."""
+    keep_n = max(1, int(keep))
+    ordered = sorted(
+        videos,
+        key=lambda row: str(row.get("published") or ""),
+        reverse=True,
+    )
+    stay = ordered[:keep_n]
+    drop = ordered[keep_n:]
+    return {
+        "keep": keep_n,
+        "total": len(ordered),
+        "keep_videos": stay,
+        "delete_videos": drop,
+        "quota_note": (
+            f"удаление {len(drop)} хайлайтов ≈ {len(drop) * _YT_DELETE_QUOTA} единиц "
+            f"квоты YouTube (videos.delete)."
+        ),
+    }
+
+
+def delete_old_highlights(
+    *,
+    keep: int = HIGHLIGHT_KEEP_DEFAULT,
+    dry_run: bool = False,
+    force_login: bool = False,
+    on_progress: ProgressCb = None,
+) -> dict[str, Any]:
+    """Delete Highlights-playlist videos older than the newest `keep`."""
+    listing = list_highlight_videos(force_login=force_login)
+    plan = plan_highlight_prune(listing["videos"], keep=keep)
+    plan["playlist_id"] = listing["playlist_id"]
+    plan["playlist_title"] = listing["playlist_title"]
+    drop = list(plan["delete_videos"])
+    if on_progress:
+        on_progress(
+            f"плейлист «{listing['playlist_title']}»: {plan['total']} роликов, "
+            f"оставить {plan['keep']}"
+        )
+        on_progress(plan["quota_note"])
+    if not drop:
+        if on_progress:
+            on_progress("удалять нечего")
+        plan["deleted"] = []
+        plan["failed"] = []
+        return plan
+    if dry_run:
+        for row in drop:
+            if on_progress:
+                on_progress(f"dry-run удалил бы {row['id']} — {row.get('title') or ''}")
+        plan["deleted"] = []
+        plan["failed"] = []
+        return plan
+    yt = youtube_service(force_login=False)
+    deleted: list[str] = []
+    failed: list[dict[str, str]] = []
+    for row in drop:
+        vid = row["id"]
+        title = str(row.get("title") or "")
+        try:
+            yt.videos().delete(id=vid).execute()
+        except HttpError as exc:
+            failed.append({"id": vid, "title": title, "error": str(exc)})
+            if on_progress:
+                on_progress(f"не удалился {vid}: {exc}")
+            continue
+        deleted.append(vid)
+        if on_progress:
+            on_progress(f"удалил {vid} — {title}")
+    plan["deleted"] = deleted
+    plan["failed"] = failed
+    if on_progress:
+        on_progress(f"готово: удалено {len(deleted)}, ошибок {len(failed)}")
+    return plan
+
+
+def add_to_highlights_playlist(
+    video_id: str,
+    *,
+    force_login: bool = False,
+    on_progress: ProgressCb = None,
+) -> dict[str, str]:
+    """Add a video once to the channel's Highlights playlist."""
+    found = find_highlights_playlist(force_login=force_login)
+    yt = youtube_service(force_login=False)
+    playlist_id = found["id"]
+    playlist_title = found["title"]
     try:
         existing = (
             yt.playlistItems()
@@ -207,7 +351,7 @@ def upload_mp4(
             "description": description or "",
             "tags": fitted,
             "categoryId": category_id,
-            "defaultLanguage": "ru",
+            **youtube_snippet_language(),
         },
         "status": status,
     }

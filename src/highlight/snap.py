@@ -217,6 +217,7 @@ def snap_clips(
                 score=clip.score,
                 hook=clip.hook,
                 reason=clip.reason,
+                script=clip.script,
                 complete=True,
                 protected=clip.protected or clip.kind in BOOKEND_KINDS,
                 flavor=clip.flavor,
@@ -316,6 +317,7 @@ def snap_hooks(clips: list[HighlightClip], utterances: list[Utterance]) -> list[
             score=clip.score,
             hook=clip.hook,
             reason=clip.reason,
+            script=clip.script,
             complete=True,
             protected=True,
             flavor=clip.flavor or "funny",
@@ -702,8 +704,13 @@ def fill_from_candidates(
     max_sec: float,
     min_sec: float,
     stories: bool,
+    by_time: bool = False,
 ) -> list[HighlightClip]:
-    """Add unused map candidates until the middle reaches min/target duration."""
+    """Add unused map candidates until the middle reaches min/target duration.
+
+    ``by_time=True`` walks unused stories in stream order (after trim/split).
+    Default keeps score order as a pre-trim safety net.
+    """
     kept = list(clips)
     if not candidates or _total(kept) >= min_sec:
         return kept
@@ -716,7 +723,10 @@ def fill_from_candidates(
         )
 
     extras: list[HighlightClip] = []
-    for cand in sorted(candidates, key=lambda c: -c.score):
+    order = sorted(
+        candidates, key=(lambda c: c.start) if by_time else (lambda c: -c.score)
+    )
+    for cand in order:
         if _total(kept) + _total(extras) >= target_sec:
             break
         made = clip_from_candidate(cand)
@@ -818,6 +828,19 @@ def _extend_thought(utterances: list[Utterance], last_idx: int, *, stories: bool
     return idx
 
 
+def fit_clip_budget(
+    clips: list[HighlightClip],
+    *,
+    target_sec: float,
+    max_sec: float,
+    min_sec: float | None = None,
+) -> list[HighlightClip]:
+    """Drop weakest middle clips so the highlight stays within min/target/max."""
+    return _fit_budget(
+        clips, target_sec=target_sec, max_sec=max_sec, min_sec=min_sec
+    )
+
+
 def _fit_budget(
     clips: list[HighlightClip],
     *,
@@ -840,8 +863,9 @@ def _fit_budget(
         if weakest_i is None:
             break
         kept.pop(weakest_i)
-    if _total(kept) > target_sec * 1.08:
-        while kept and _total(kept) > target_sec * 1.08 and len(kept) > 1:
+    ceiling = min(max_sec, target_sec * 1.04)
+    if _total(kept) > ceiling:
+        while kept and _total(kept) > ceiling and len(kept) > 1:
             weakest_i = weakest_droppable(kept)
             if weakest_i is None:
                 break

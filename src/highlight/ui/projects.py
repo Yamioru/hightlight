@@ -1,6 +1,8 @@
 from __future__ import annotations
 
 import json
+import shutil
+import time
 from pathlib import Path
 from typing import Any
 
@@ -28,6 +30,34 @@ def _safe_id(stream_id: str) -> str:
     if any(ch in sid for ch in '<>:"|?*'):
         raise ValueError("Некорректный id стрима")
     return sid
+
+
+def _win_file_busy(exc: OSError) -> bool:
+    win = getattr(exc, "winerror", None)
+    return win in {5, 32} or getattr(exc, "errno", None) in {11, 13, 16}
+
+
+def delete_project(root: Path, stream_id: str) -> Path:
+    """Remove output/<id>/ entirely (source, ASR, highlight, shorts)."""
+    base = output_root(root).resolve()
+    work = project_dir(root, stream_id).resolve()
+    if work == base or base not in work.parents:
+        raise ValueError("Некорректный путь проекта")
+    if not work.is_dir():
+        raise FileNotFoundError(work)
+    last: OSError | None = None
+    for i in range(12):
+        try:
+            shutil.rmtree(work)
+            return work
+        except OSError as exc:
+            last = exc
+            if not _win_file_busy(exc):
+                raise
+            time.sleep(0.25 * (i + 1))
+    if last is not None:
+        raise last
+    return work
 
 
 def _read_json(path: Path) -> dict[str, Any]:
@@ -129,6 +159,7 @@ def project_payload(root: Path, stream_id: str) -> dict[str, Any]:
         "preview": preview,
         "short_candidates": short_candidates,
         "has_webcam_box": (hl / "webcam_box.json").is_file(),
+        "has_audio": (work / "cache" / "audio.wav").is_file(),
         "youtube_id": yt_id,
         "youtube_id_file": HIGHLIGHT_YT_ID_FILE,
         "covers_ab": covers,
@@ -140,8 +171,15 @@ def project_payload(root: Path, stream_id: str) -> dict[str, Any]:
     }
 
 
-def _file_src(stream_id: str, rel: str) -> str:
-    return f"/api/files/{stream_id}/{rel.replace(chr(92), '/')}"
+def _file_src(stream_id: str, rel: str, path: Path | None = None) -> str:
+    url = f"/api/files/{stream_id}/{rel.replace(chr(92), '/')}"
+    stamp = path if path is not None else None
+    if stamp is not None and stamp.is_file():
+        try:
+            url += f"?v={stamp.stat().st_mtime_ns}"
+        except OSError:
+            pass
+    return url
 
 
 def _draft_shorts_payload(hl: Path, stream_id: str) -> list[dict[str, Any]]:
@@ -160,7 +198,9 @@ def _draft_shorts_payload(hl: Path, stream_id: str) -> list[dict[str, Any]]:
             {
                 "rank": rank,
                 "title": _first_line(child / "title.txt") or f"#{rank}",
-                "src": _file_src(stream_id, f"highlight/shorts_draft/{rank}/short.mp4"),
+                "src": _file_src(
+                    stream_id, f"highlight/shorts_draft/{rank}/short.mp4", mp4
+                ),
             }
         )
     return out
@@ -182,7 +222,7 @@ def _preview_payload(
                 "rank": 0,
                 "title": title,
                 "label": "хайлайт",
-                "src": _file_src(stream_id, "highlight/highlight.mp4"),
+                "src": _file_src(stream_id, "highlight/highlight.mp4", highlight_mp4),
                 "portrait": False,
             }
         )
@@ -211,7 +251,7 @@ def _preview_payload(
                 "rank": rank,
                 "title": row.get("title") or f"#{rank}",
                 "label": f"1080p #{rank}",
-                "src": _file_src(stream_id, rel),
+                "src": row.get("src") or _file_src(stream_id, rel),
                 "portrait": True,
             }
         )
@@ -239,7 +279,7 @@ def _shorts_payload(hl: Path, stream_id: str = "") -> list[dict[str, Any]]:
                 "has_title": (folder / "title.txt").is_file(),
                 "has_cover": (folder / "cover.jpg").is_file(),
                 "default_file": default,
-                "src": _file_src(stream_id, rel) if stream_id and has_plain else "",
+                "src": _file_src(stream_id, rel, folder / "short.mp4") if stream_id and has_plain else "",
             }
         )
     return out
@@ -251,7 +291,7 @@ def list_projects(root: Path) -> list[dict[str, Any]]:
         return []
     rows: list[dict[str, Any]] = []
     for child in base.iterdir():
-        if not child.is_dir():
+        if not child.is_dir() or child.name.startswith(("_", ".")):
             continue
         try:
             rows.append(project_payload(base, child.name))

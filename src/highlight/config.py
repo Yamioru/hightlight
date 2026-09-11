@@ -53,8 +53,8 @@ HOOK_ONSET_LOOKBACK = 0.9
 HOOK_SYLLABLE_BLEED = 0.12
 CUT_SEEK_STAMP = "abs_ss_transcode_v1"
 MIN_DURATION_MIN = 20
-PREFERRED_DURATION_MIN = 29
-MAX_DURATION_MIN = 32
+PREFERRED_DURATION_MIN = 25
+MAX_DURATION_MIN = 30
 STORY_CLIP_MAX_SEC = 330.0
 STORY_EXTEND_SEC = 75.0
 STORY_FILL_MIN_SEC = 18.0
@@ -73,10 +73,11 @@ VAD_WORD_LOOKBACK = 1.2
 SPEECH_END_PAD = 0.55
 TAIL_SILENCE_PAD = 3.5
 TAIL_SILENCE_GAP = 0.8
-MAX_INTERNAL_SILENCE_SEC = 3.5
-SPLIT_KEEP_PAUSE_SEC = 0.8
+MAX_INTERNAL_SILENCE_SEC = 8.0
+SPLIT_KEEP_PAUSE_SEC = 1.2
+WORD_END_SLACK = 0.35
 EDGE_SILENCE_SEC = 1.0
-EDGE_FADE_SEC = 0.6
+EDGE_FADE_SEC = 1.0
 EDGE_FADE_LOOSE_SEC = 0.15
 SKIP_DIP_SEC = 0.3
 SKIP_AFADE_SEC = 0.5
@@ -88,6 +89,14 @@ HOOK_MIN_TOTAL = 12.0
 HOOK_MAX_TOTAL = 18.0
 SHORT_MAX_SEC = 59.0
 SHORT_MIN_STORY_SEC = 8.0
+# One YouTube fetch for a short: room to trim/extend without another download.
+SHORT_RAW_PAD_SEC = 24.0
+SCRIPT_VERIFY_ROUNDS = 3
+SHORT_INTERNAL_SILENCE_SEC = 3.5
+SHORT_SKIP_STUB_SEC = 6.0
+SHORT_END_PAD_SEC = 0.1
+SHORT_END_AUDIO_FADE_SEC = 0.3
+SHORT_END_VIDEO_FADE_SEC = 2.0
 SHORT_COUNT_MIN = 1
 SHORT_COUNT_MAX = 4
 SHORT_COUNT_PREF = 3
@@ -163,6 +172,9 @@ ASR_DEVICE_DEFAULT = "cuda"
 ASR_COMPUTE_TYPE = "float16"
 ASR_CHUNK_SEC = 10 * 60
 ASR_CHUNK_OVERLAP = 2.0
+ASR_ENGINE_DEFAULT = "whisper"
+ASR_ENGINES = ("whisper", "gigaam")
+GIGAAM_CHUNK_SEC = 20.0
 GREETING_WINDOW_SEC = 20 * 60
 FAREWELL_WINDOW_SEC = 25 * 60
 EVENT_SCORE_THRESHOLD = 0.25
@@ -340,6 +352,45 @@ def parse_video_encoder(raw: str | None) -> str:
     if text == "auto":
         return "auto"
     raise ValueError("video encoder: gpu, cpu или auto")
+
+
+def parse_asr_engine(raw: str | None) -> str:
+    text = (raw or "").strip().lower()
+    if not text:
+        return ASR_ENGINE_DEFAULT
+    if text in {"giga", "gigaam", "gigaam-v3", "v3", "v3_e2e_rnnt"}:
+        return "gigaam"
+    if text in {"whisper", "faster-whisper", "large-v3"}:
+        return "whisper"
+    raise ValueError("asr-engine: whisper или gigaam")
+
+
+def current_asr_engine() -> str:
+    override = getattr(_tls, "asr_engine", None)
+    if override:
+        return override
+    return ASR_ENGINE_DEFAULT
+
+
+def bind_asr_engine(choice: str | None) -> str:
+    engine = parse_asr_engine(choice)
+    _tls.asr_engine = engine
+    return engine
+
+
+@contextmanager
+def asr_engine_scope(choice: str | None):
+    """Pin local ASR (whisper / gigaam) for this thread: transcript, snap, verify."""
+    prev = getattr(_tls, "asr_engine", None)
+    had = hasattr(_tls, "asr_engine")
+    _tls.asr_engine = parse_asr_engine(choice)
+    try:
+        yield _tls.asr_engine
+    finally:
+        if had:
+            _tls.asr_engine = prev
+        elif hasattr(_tls, "asr_engine"):
+            delattr(_tls, "asr_engine")
 
 
 def _wanted_video_encoder() -> str:
@@ -604,11 +655,11 @@ def apply_short_highlight_link(text: str, yt_id: str) -> str:
 
 
 # YouTube snippet.tags — суммарно ≤ 500 символов (лимит API).
+# Пробел в теге YouTube считает как кавычки вокруг фразы (+2 к лимиту).
 DEFAULT_YT_TAGS: tuple[str, ...] = (
     "Cake",
     "C_a_k_e",
     "Кекс",
-    "victimcourt",
     "прохождение",
     "твич хайлайты",
     "прохождения",
@@ -649,8 +700,10 @@ DEFAULT_YT_TAGS: tuple[str, ...] = (
     "мета 7.38",
 )
 YT_TAGS_MAX_CHARS = 500
+YT_TAG_MAX_CHARS = 30
 YT_TOPIC_TAGS_MAX_CHARS = 100
 DEFAULT_YT_CATEGORY_ID = "20"
+DEFAULT_YT_LANGUAGE = "ru"
 YT_TAGS_FILE = "youtube_tags.txt"
 YT_TAGS_EXAMPLE = "youtube_tags.example.txt"
 _YT_TAGS_SOURCE_HINT = {
@@ -661,16 +714,91 @@ _YT_TAGS_SOURCE_HINT = {
 }
 
 
+def youtube_snippet_language() -> dict[str, str]:
+    """Title/description + audio language. Stops Studio from guessing en-US."""
+    return {
+        "defaultLanguage": DEFAULT_YT_LANGUAGE,
+        "defaultAudioLanguage": DEFAULT_YT_LANGUAGE,
+    }
+
+
+# Gemini topic tags: format/tone words, not searchable entities.
+GENERIC_TOPIC_TAGS: frozenset[str] = frozenset(
+    {
+        "истории",
+        "история",
+        "нарезка",
+        "нарезки",
+        "постирония",
+        "ирония",
+        "антихайп",
+        "хайлайты",
+        "хайлайт",
+        "highlights",
+        "highlight",
+        "twitch",
+        "стрим",
+        "стримы",
+        "стример",
+        "моменты",
+        "лучшие моменты",
+        "твич хайлайты",
+        "клипы",
+        "клип",
+        "compilation",
+        "recap",
+        "stories",
+        "story",
+        "funny",
+        "memes",
+        "мем",
+        "мемы",
+        "вайб",
+        "ору",
+        "топ",
+        "лучший",
+        "подкаст",
+        "games",
+        "game",
+        "top",
+        "stream",
+        "shorts",
+        "шортс",
+        "youtube",
+        "видео",
+        "контент",
+        "разговоры",
+        "разговор",
+        "монолог",
+        "монологи",
+        "вспышки",
+        "гаги",
+    }
+)
+
+
 def _clean_youtube_tags(tags: list[str] | tuple[str, ...]) -> list[str]:
     cleaned: list[str] = []
     seen: set[str] = set()
     for raw in tags:
         tag = " ".join(str(raw).split()).strip()
-        if not tag or tag.lower() in seen:
+        tag = re.sub(r'[<>|]+', "", tag).strip()
+        if not tag or len(tag) > YT_TAG_MAX_CHARS:
+            continue
+        if tag.lower() in seen:
             continue
         seen.add(tag.lower())
         cleaned.append(tag)
     return cleaned
+
+
+def filter_topic_tags(tags: list[str] | tuple[str, ...]) -> list[str]:
+    """Drop format/tone words; keep game names, brands, books, searchable topics."""
+    return [
+        tag
+        for tag in _clean_youtube_tags(tags)
+        if tag.casefold() not in GENERIC_TOPIC_TAGS
+    ]
 
 
 def parse_youtube_tags_text(text: str) -> list[str]:
@@ -686,11 +814,19 @@ def format_youtube_tags_text(tags: list[str] | tuple[str, ...]) -> str:
     return ", ".join(_clean_youtube_tags(tags))
 
 
+def youtube_tag_cost(tag: str) -> int:
+    """YouTube's snippet.tags budget for one keyword, including quote wrapping."""
+    n = len(tag)
+    if " " in tag:
+        n += 2
+    return n
+
+
 def youtube_tags_char_count(tags: list[str] | tuple[str, ...]) -> int:
     cleaned = _clean_youtube_tags(tags)
     if not cleaned:
         return 0
-    return sum(len(t) for t in cleaned) + len(cleaned) - 1
+    return sum(youtube_tag_cost(t) for t in cleaned) + len(cleaned) - 1
 
 
 def stream_dir_from_title(title_file: Path) -> Path | None:
@@ -855,7 +991,7 @@ def compose_youtube_tags(
     limit: int = YT_TAGS_MAX_CHARS,
 ) -> list[str]:
     """Game + topical extras (≤100 chars) first, then the channel's standard tags."""
-    topic_fitted = fit_youtube_tags(topic or [], limit=topic_limit)
+    topic_fitted = fit_youtube_tags(filter_topic_tags(topic or []), limit=topic_limit)
     return fit_youtube_tags(
         [*(game or []), *topic_fitted, *(standard or [])],
         limit=limit,
@@ -876,11 +1012,7 @@ def resolve_upload_tags(
         standard = load_youtube_tags(
             resolved, title_file=title_file, explicit=explicit
         )
-    return compose_youtube_tags(
-        game=game_tags_from_meta(load_stream_meta_json(resolved)),
-        topic=topic_tags_from_title_file(title_file),
-        standard=standard,
-    )
+    return fit_youtube_tags(standard)
 
 
 def resolve_upload_category(

@@ -8,10 +8,13 @@ import typer
 from rich.console import Console
 
 from highlight.config import (
+    ASR_COMPUTE_TYPE,
     ASR_DEVICE_DEFAULT,
+    ASR_ENGINE_DEFAULT,
     DEFAULT_ASR,
     DEFAULT_MODE,
     WHISPER_MODEL_DEFAULT,
+    parse_asr_engine,
     which_ffmpeg,
 )
 from highlight.models import Mode
@@ -48,6 +51,10 @@ def run_cmd(
     url: Annotated[str, typer.Argument(help="Ссылка на YouTube")],
     mode: Annotated[str, typer.Option("--mode", "-m", help="mix | hype | stories | both")] = DEFAULT_MODE,
     asr: Annotated[str, typer.Option("--asr", help="local | groq | youtube")] = DEFAULT_ASR,
+    asr_engine: Annotated[
+        str,
+        typer.Option("--asr-engine", help="local ASR: whisper | gigaam"),
+    ] = ASR_ENGINE_DEFAULT,
     whisper_model: Annotated[str, typer.Option("--whisper-model", help="Модель faster-whisper")] = WHISPER_MODEL_DEFAULT,
     device: Annotated[str, typer.Option("--device", help="cuda | cpu")] = ASR_DEVICE_DEFAULT,
     skip_download: Annotated[bool, typer.Option("--skip-download", help="Только расшифровка и план нарезки")] = False,
@@ -87,6 +94,10 @@ def run_cmd(
     asr_l = asr.lower().strip()
     if asr_l not in {"local", "groq", "youtube"}:
         raise typer.BadParameter("asr: local, groq или youtube")
+    try:
+        engine_l = parse_asr_engine(asr_engine)
+    except ValueError as exc:
+        raise typer.BadParameter(str(exc)) from exc
     modes: list[Mode]
     if mode_l == "both":
         modes = ["hype", "stories"]
@@ -98,13 +109,13 @@ def run_cmd(
         console.print(f"[red]{exc}[/]")
         raise typer.Exit(1) from exc
     try:
-        from highlight.config import parse_video_encoder, video_encoder_scope
+        from highlight.config import asr_engine_scope, parse_video_encoder, video_encoder_scope
 
         try:
             parse_video_encoder(video_encoder)
         except ValueError as enc_exc:
             raise typer.BadParameter(str(enc_exc)) from enc_exc
-        with video_encoder_scope(video_encoder):
+        with video_encoder_scope(video_encoder), asr_engine_scope(engine_l):
             run_pipeline(
                 url,
                 modes=modes,
@@ -115,6 +126,7 @@ def run_cmd(
                 output_root=output,
                 quality=quality,
                 asr=asr_l,  # type: ignore[arg-type]
+                asr_engine=engine_l,
                 whisper_model=whisper_model,
                 device=device,
                 chat_nicks=chat_nicks,
@@ -339,6 +351,10 @@ def short_cmd(
             help="Монтаж: gpu (NVENC) | cpu (libx264) | auto",
         ),
     ] = None,
+    asr_engine: Annotated[
+        str,
+        typer.Option("--asr-engine", help="края и проверка текста: whisper | gigaam"),
+    ] = ASR_ENGINE_DEFAULT,
 ) -> None:
     """Собрать или пересобрать 1–4 вертикальных Short (у каждого short.mp4 и short_captions.mp4)."""
     from highlight.shorts import build_short, resolve_highlight_dir
@@ -365,13 +381,17 @@ def short_cmd(
             console.print(f"[red]{exc}[/]")
             raise typer.Exit(1) from exc
     try:
-        from highlight.config import parse_video_encoder, video_encoder_scope
+        from highlight.config import asr_engine_scope, parse_asr_engine, parse_video_encoder, video_encoder_scope
 
         try:
             parse_video_encoder(video_encoder)
         except ValueError as enc_exc:
             raise typer.BadParameter(str(enc_exc)) from enc_exc
-        with video_encoder_scope(video_encoder):
+        try:
+            engine_l = parse_asr_engine(asr_engine)
+        except ValueError as asr_exc:
+            raise typer.BadParameter(str(asr_exc)) from asr_exc
+        with video_encoder_scope(video_encoder), asr_engine_scope(engine_l):
             out = build_short(
                 highlight_dir,
                 work=highlight_dir.parent,
@@ -431,6 +451,50 @@ def webcam_cmd(
     console.print("пересоберите шортс: highlight short " + highlight_dir.parent.name)
 
 
+@app.command("yt-prune")
+def yt_prune_cmd(
+    keep: Annotated[
+        int,
+        typer.Option("--keep", "-k", help="Сколько самых новых хайлайтов оставить"),
+    ] = 10,
+    dry_run: Annotated[
+        bool,
+        typer.Option("--dry-run", help="Только показать, что удалилось бы"),
+    ] = False,
+    force_login: Annotated[
+        bool,
+        typer.Option("--force-login", help="Снова открыть браузер для OAuth"),
+    ] = False,
+) -> None:
+    """Удалить с канала хайлайты старше последних --keep в плейлисте «Хайлайты»."""
+    if keep < 1:
+        raise typer.BadParameter("keep должен быть ≥ 1")
+    from highlight.yt_upload import delete_old_highlights
+
+    try:
+        plan = delete_old_highlights(
+            keep=keep,
+            dry_run=dry_run,
+            force_login=force_login,
+            on_progress=lambda msg: console.print(f"  {msg}"),
+        )
+    except Exception as exc:
+        console.print(f"[red]{exc}[/]")
+        raise typer.Exit(1) from exc
+    drop = plan.get("delete_videos") or []
+    if not drop:
+        console.print("[green]удалять нечего[/]")
+        return
+    if dry_run:
+        console.print(f"[yellow]--dry-run: {len(drop)} роликов не удалял[/]")
+        return
+    failed = plan.get("failed") or []
+    if failed:
+        console.print(f"[yellow]ошибок: {len(failed)}[/]")
+        raise typer.Exit(1)
+    console.print(f"[green]удалено: {len(plan.get('deleted') or [])}[/]")
+
+
 @app.command("ui")
 def ui_cmd(
     port: Annotated[int, typer.Option("--port", "-p", help="Порт localhost")] = 8765,
@@ -456,10 +520,19 @@ def ui_cmd(
 
 
 def main(argv: Optional[list[str]] = None) -> None:
-    """Entry: `highlight URL` → run; `highlight ui|translate|covers|short|webcam …`."""
+    """Entry: `highlight URL` → run; `highlight ui|translate|covers|short|webcam|yt-prune …`."""
     args = list(sys.argv[1:] if argv is None else argv)
     if args and not args[0].startswith("-"):
-        known = {"run", "translate", "covers", "short", "webcam", "ui", "help"}
+        known = {
+            "run",
+            "translate",
+            "covers",
+            "short",
+            "webcam",
+            "ui",
+            "yt-prune",
+            "help",
+        }
         if args[0] not in known and (_looks_like_url(args[0]) or len(args[0]) == 11):
             if _looks_like_url(args[0]):
                 sys.argv = [sys.argv[0], "run", *args]

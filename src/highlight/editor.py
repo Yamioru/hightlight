@@ -33,10 +33,10 @@ from highlight.config import (
     which_ffprobe,
 )
 from highlight.chapters import format_title_file
-from highlight.cover import extract_frame, render_cover
+from highlight.cover import extract_frame, hype_cover_lines, render_cover
 from highlight.credits import render_credits
 from highlight.models import HighlightClip, HighlightMeta, Mode
-from highlight.splash import frame_has_streamer_face, intro_still, render_splash
+from highlight.splash import frame_has_streamer_face, intro_still
 from highlight.youtube import (
     SOURCE_HEIGHT_SLACK,
     download_section,
@@ -338,31 +338,19 @@ def assemble(
 
     if not no_cover:
         if on_progress:
-            on_progress("обложка (SDXL/rembg)…")
+            on_progress("обложка (грейд + hype-текст)…")
         frame = dest_dir / "thumb_frame.jpg"
         src = source_for_thumb or (clips[0] if clips else out)
         local_t = thumb_time if source_for_thumb is not None else min(
             2.0, max(0.3, _probe_duration(src) * 0.35)
         )
         extract_frame(src, frame, local_t)
-        splash_work = dest_dir / "splash"
-        if splash_work.exists():
-            shutil.rmtree(splash_work, ignore_errors=True)
-        try:
-            render_splash(
-                frame,
-                dest_dir / "cover.jpg",
-                mode=mode,
-                lines=meta.cover_lines,
-                work=splash_work,
-            )
-        except Exception:
-            render_cover(
-                frame,
-                dest_dir / "cover.jpg",
-                mode=mode,
-                lines=meta.cover_lines,
-            )
+        render_cover(
+            frame,
+            dest_dir / "cover.jpg",
+            mode="hype",
+            lines=hype_cover_lines(meta.cover_lines),
+        )
     (dest_dir / "title.txt").write_text(
         format_title_file(meta.title, meta.title_alt, meta.description),
         encoding="utf-8",

@@ -67,6 +67,23 @@ code {
   gap: 1rem;
   min-width: 0;
 }
+#btnQuit { flex: 0 0 auto; }
+.ui-closed {
+  position: fixed;
+  inset: 0;
+  z-index: 80;
+  margin: 0;
+  background: var(--bg);
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  gap: 0.35rem;
+  text-align: center;
+  padding: 2rem;
+}
+.ui-closed[hidden] { display: none; }
+.ui-closed p { margin: 0; font-size: 1.15rem; }
 .enc-switch {
   display: flex;
   align-items: center;
@@ -121,8 +138,14 @@ code {
   text-transform: uppercase;
 }
 .plist { list-style: none; margin: 0; padding: 0; }
-.plist li button {
-  width: 100%;
+.plist li {
+  display: flex;
+  align-items: stretch;
+  gap: 0.15rem;
+}
+.plist .plist-open {
+  flex: 1;
+  min-width: 0;
   text-align: left;
   background: transparent;
   border: 0;
@@ -131,8 +154,26 @@ code {
   border-radius: 8px;
   cursor: pointer;
 }
-.plist li button:hover { background: var(--panel-2); }
-.plist li.active button { background: #2a261f; outline: 1px solid var(--accent-dim); }
+.plist .plist-open:hover { background: var(--panel-2); }
+.plist li.active .plist-open { background: #2a261f; outline: 1px solid var(--accent-dim); }
+.plist .plist-del {
+  flex: 0 0 auto;
+  align-self: center;
+  width: auto;
+  padding: 0.25rem 0.5rem;
+  font-size: 1rem;
+  line-height: 1;
+  color: var(--danger);
+  background: transparent;
+  border: 0;
+  border-radius: 6px;
+  opacity: 0.5;
+}
+.plist .plist-del:hover {
+  opacity: 1;
+  background: #3a221c;
+  border-color: transparent;
+}
 .plist .t { display: block; font-weight: 600; }
 .plist .s { display: flex; gap: 0.35rem; flex-wrap: wrap; margin-top: 0.25rem; }
 .tag {
@@ -309,7 +350,7 @@ button.compact { padding: 0.3rem 0.55rem; font-size: 0.78rem; }
 .preview-panel h2 { margin-top: 0; }
 .preview-grid {
   display: grid;
-  grid-template-columns: repeat(auto-fill, minmax(150px, 1fr));
+  grid-template-columns: repeat(auto-fill, minmax(160px, 1fr));
   gap: 0.7rem;
 }
 .preview-card {
@@ -318,13 +359,26 @@ button.compact { padding: 0.3rem 0.55rem; font-size: 0.78rem; }
   border-radius: 8px;
   overflow: hidden;
 }
+.preview-card[data-kind="highlight"] {
+  grid-column: 1 / -1;
+}
 .preview-card video {
   display: block;
   width: 100%;
   background: #080808;
 }
-.preview-card video.portrait { aspect-ratio: 9 / 16; object-fit: cover; }
-.preview-card video.landscape { aspect-ratio: 16 / 9; object-fit: cover; }
+.preview-card[data-kind="highlight"] video {
+  aspect-ratio: 16 / 9;
+  object-fit: contain;
+  max-height: 280px;
+}
+.preview-card video.portrait {
+  aspect-ratio: 9 / 16;
+  object-fit: contain;
+  max-height: 320px;
+  margin: 0 auto;
+}
+.preview-card video.landscape { aspect-ratio: 16 / 9; object-fit: contain; }
 .preview-card span {
   display: block;
   padding: 0.35rem 0.45rem 0.5rem;

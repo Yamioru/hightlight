@@ -5,8 +5,10 @@ import os
 import re
 import struct
 import warnings
+from datetime import datetime, timezone
 from pathlib import Path
 from urllib.parse import parse_qs, urlparse
+from zoneinfo import ZoneInfo
 
 import httpx
 import yt_dlp
@@ -212,6 +214,26 @@ def category_from_ydl(info: dict | None) -> tuple[str, str]:
     return DEFAULT_YT_CATEGORY_ID, _YT_CATEGORY_IDS[DEFAULT_YT_CATEGORY_ID]
 
 
+def upload_date_from_ydl(info: dict | None) -> str:
+    """Stream calendar day as YYYYMMDD. Prefer timestamp in Europe/Moscow."""
+    raw = info or {}
+    ts = raw.get("release_timestamp") or raw.get("timestamp")
+    try:
+        sec = int(float(ts))
+    except (TypeError, ValueError):
+        sec = 0
+    if sec > 0:
+        try:
+            tz = ZoneInfo("Europe/Moscow")
+        except Exception:
+            tz = timezone.utc
+        return datetime.fromtimestamp(sec, tz=tz).strftime("%Y%m%d")
+    d = str(raw.get("upload_date") or raw.get("release_date") or "").strip()
+    if len(d) >= 8 and d[:8].isdigit():
+        return d[:8]
+    return ""
+
+
 def complete_stream_meta(
     meta: VideoMeta,
     info: dict | None = None,
@@ -220,11 +242,14 @@ def complete_stream_meta(
     detect_game: bool = True,
 ) -> VideoMeta:
     """Fill category from yt-dlp; game name from cache or a small Gemini call."""
+    cached = cached if isinstance(cached, dict) else {}
+    date = upload_date_from_ydl(info) or str(cached.get("upload_date") or "").strip()
+    if len(date) >= 8 and date[:8].isdigit():
+        meta.upload_date = date[:8]
     if info:
         cid, cname = category_from_ydl(info)
         meta.category_id = cid
         meta.category_name = cname
-    cached = cached if isinstance(cached, dict) else {}
     if cached.get("category_id") and not info:
         cid = str(cached.get("category_id") or "").strip()
         if cid.isdigit():
@@ -281,6 +306,7 @@ def extract_meta(url: str) -> tuple[VideoMeta, dict]:
         webpage_url=str(info.get("webpage_url") or url),
         category_id=cid,
         category_name=cname,
+        upload_date=upload_date_from_ydl(info),
     )
     if not meta.id:
         raise RuntimeError("У видео нет id.")

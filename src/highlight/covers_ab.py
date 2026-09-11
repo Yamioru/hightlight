@@ -5,7 +5,7 @@ import shutil
 from pathlib import Path
 from typing import Callable
 
-from highlight.cover import extract_frame, render_cover, underground_grade
+from highlight.cover import extract_frame, hype_cover_lines, render_cover, underground_grade
 from highlight.models import Mode
 from highlight.splash import render_splash
 from PIL import Image
@@ -84,7 +84,7 @@ def generate_cover_variants(
         if on_progress:
             on_progress(f"D пропуск: {exc}")
 
-    alt_lines = _alt_lines(lines)
+    alt_lines = hype_cover_lines(lines)
     dest_e = out_dir / "E_alt_text.jpg"
     if on_progress:
         on_progress(f"E: грейд + другой текст ({alt_lines})")
@@ -117,11 +117,11 @@ def generate_cover_variants(
         "1. Studio → ролик → Details → Thumbnail → Test & Compare (если есть)\n"
         "   или просто смените обложку вручную на вариант с лучшим CTR.\n"
         "2. Варианты:\n"
-        "   A_baseline     — то, что уже в cover.jpg\n"
+        "   A_baseline     — то, что уже в cover.jpg (тот же стиль, что E)\n"
         "   B_grade_text   — грейд кадра + текст, без SDXL\n"
         "   C_splash_strong— SDXL сильнее стилизует фон\n"
         "   D_big_face     — лицо крупнее\n"
-        "   E_alt_text     — другой текст / hype-регистр\n"
+        "   E_alt_text     — грейд + hype CAPS (дефолтная обложка пайплайна)\n"
         "   F_no_text      — без текста (проверить, нужен ли текст вообще)\n"
         "3. Смотрите CTR 24–72 ч. Победителя можно залить:\n"
         "   highlight translate VIDEO_ID --cover path\\to\\winner.jpg\n",
@@ -148,18 +148,6 @@ def _load_cover_meta(highlight_dir: Path) -> tuple[Mode, list[str]]:
         except Exception:
             pass
     return mode, lines
-
-
-def _alt_lines(lines: list[str]) -> list[str]:
-    if not lines:
-        return ["ОР НА СТРИМЕ", "СМОТРИ"]
-    a = lines[0].strip().upper()
-    b = (lines[1].strip().upper() if len(lines) > 1 else "СМОТРИ ДО КОНЦА")
-    if len(a) > 28:
-        a = a[:27] + "…"
-    if len(b) > 28:
-        b = b[:27] + "…"
-    return [a, b]
 
 
 def _ensure_frame(highlight_dir: Path, *, on_progress: ProgressCb = None) -> Path:

@@ -80,6 +80,20 @@ def render_cover(
     return dest
 
 
+def hype_cover_lines(lines: list[str] | None) -> list[str]:
+    """Style E: uppercase lines for grade+text covers."""
+    clean = [str(x).strip() for x in (lines or []) if str(x).strip()]
+    if not clean:
+        return ["ОР НА СТРИМЕ", "СМОТРИ"]
+    a = clean[0].upper()
+    b = (clean[1].upper() if len(clean) > 1 else "СМОТРИ ДО КОНЦА")
+    if len(a) > 28:
+        a = a[:27] + "…"
+    if len(b) > 28:
+        b = b[:27] + "…"
+    return [a, b]
+
+
 def overlay_cover_text(
     img: Image.Image,
     dest: Path,

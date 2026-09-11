@@ -97,7 +97,10 @@ def _collect_concat_words(
     have_wav = wav.is_file()
     if on_progress and windows:
         if have_wav:
-            on_progress("Whisper: слова речи по окнам шортса…")
+            from highlight.config import current_asr_engine
+
+            label = "GigaAM" if current_asr_engine() == "gigaam" else "Whisper"
+            on_progress(f"{label}: слова речи по окнам шортса…")
         else:
             on_progress("нет audio.wav — слова из расшифровки")
     out: list[dict] = []

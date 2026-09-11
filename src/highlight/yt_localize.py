@@ -15,9 +15,9 @@ from googleapiclient.discovery import build
 from googleapiclient.errors import HttpError
 
 from highlight.config import (
+    DEFAULT_YT_LANGUAGE,
     ROOT,
     gemini_api_key,
-    gemini_models,
     parse_json_loose,
     sleep_backoff,
 )
@@ -46,16 +46,17 @@ AUTO_DUB_LOCALES: tuple[tuple[str, str], ...] = (
 YT_SCOPES = ("https://www.googleapis.com/auth/youtube.force-ssl",)
 DEFAULT_TOKEN_PATH = ROOT / ".yt_oauth_token.json"
 _TITLE_MAX = 100
-_CHUNK = 3
-_GEMINI_TIMEOUT_MS = 90_000
-# Prefer fast flash for bulk localize (full gemini_models() list can hang on thinking).
+_GEMINI_TIMEOUT_MS = 40_000
+# Fast non-thinking models only. Pipeline GEMINI_MODEL (3.6-flash) is too slow here.
 _LOCALIZE_MODELS = (
+    "gemini-2.5-flash-lite",
+    "gemini-flash-lite-latest",
+    "gemini-2.0-flash",
     "gemini-2.5-flash",
     "gemini-flash-latest",
-    "gemini-3-flash-preview",
-    "gemini-3.5-flash",
-    "gemini-3.6-flash",
 )
+_gemini_client: genai.Client | None = None
+_logged_localize_model = False
 
 ProgressCb = Callable[[str], None] | None
 
@@ -197,35 +198,50 @@ def _clip_title(title: str) -> str:
 
 
 def _localize_models() -> tuple[str, ...]:
-    preferred = gemini_models()
-    # Put configured preferred first, then fast localize defaults, dedupe.
+    import os
+
+    extra = (os.getenv("GEMINI_LOCALIZE_MODEL") or "").strip()
     ordered: list[str] = []
-    for m in (*preferred[:1], *_LOCALIZE_MODELS, *preferred):
-        if m not in ordered:
-            ordered.append(m)
+    for name in ((extra,) if extra else ()) + _LOCALIZE_MODELS:
+        if name and name not in ordered:
+            ordered.append(name)
     return tuple(ordered)
 
 
+def _client() -> genai.Client:
+    global _gemini_client
+    if _gemini_client is None:
+        _gemini_client = genai.Client(
+            api_key=gemini_api_key(),
+            http_options=types.HttpOptions(timeout=_GEMINI_TIMEOUT_MS),
+        )
+    return _gemini_client
+
+
 def _gemini_json(prompt: str, *, temperature: float = 0.2) -> dict[str, Any]:
-    client = genai.Client(
-        api_key=gemini_api_key(),
-        http_options=types.HttpOptions(timeout=_GEMINI_TIMEOUT_MS),
-    )
+    global _logged_localize_model
+    client = _client()
     last_err: Exception | None = None
     for model in _localize_models():
         use_temp = True
+        thinking = True
         for attempt in range(3):
             try:
 
-                def _call(cfg_temp: bool = use_temp) -> dict[str, Any]:
+                def _call(
+                    cfg_temp: bool = use_temp,
+                    cfg_think: bool = thinking,
+                ) -> dict[str, Any]:
                     cfg: dict[str, Any] = {"response_mime_type": "application/json"}
                     if cfg_temp:
                         cfg["temperature"] = temperature
-                    # Keep responses short — thinking models otherwise stall.
-                    try:
-                        cfg["thinking_config"] = types.ThinkingConfig(thinking_budget=0)
-                    except Exception:
-                        pass
+                    if cfg_think:
+                        try:
+                            cfg["thinking_config"] = types.ThinkingConfig(
+                                thinking_budget=0
+                            )
+                        except Exception:
+                            pass
                     response = client.models.generate_content(
                         model=model,
                         contents=prompt,
@@ -239,14 +255,23 @@ def _gemini_json(prompt: str, *, temperature: float = 0.2) -> dict[str, Any]:
                 with ThreadPoolExecutor(max_workers=1) as pool:
                     fut = pool.submit(_call)
                     try:
-                        return fut.result(timeout=_GEMINI_TIMEOUT_MS / 1000 + 5)
+                        data = fut.result(timeout=_GEMINI_TIMEOUT_MS / 1000 + 5)
                     except FuturesTimeout as exc:
                         raise TimeoutError(
                             f"Gemini {model} не ответил за {_GEMINI_TIMEOUT_MS // 1000}с"
                         ) from exc
+                if not _logged_localize_model:
+                    print(f"Gemini localize: {model}")
+                    _logged_localize_model = True
+                return data
             except Exception as exc:
                 last_err = exc
                 msg = str(exc).lower()
+                if thinking and any(
+                    w in msg for w in ("thinking", "budget", "not supported")
+                ):
+                    thinking = False
+                    continue
                 if use_temp and any(
                     w in msg
                     for w in (
@@ -265,8 +290,7 @@ def _gemini_json(prompt: str, *, temperature: float = 0.2) -> dict[str, Any]:
                 if "not found" in msg or ("invalid" in msg and "model" in msg):
                     break
                 if "timeout" in msg or "timed out" in msg:
-                    sleep_backoff(attempt, base=2.0)
-                    continue
+                    break
                 sleep_backoff(attempt, base=2.0)
         continue
     raise RuntimeError(f"Gemini не ответил: {last_err}")
@@ -354,23 +378,69 @@ def translate_packaging(
             on_progress("все локали уже в файле — перевод пропускаю")
         return out
 
-    total = (len(pending) + _CHUNK - 1) // _CHUNK
-    for n, i in enumerate(range(0, len(pending), _CHUNK), start=1):
-        chunk = pending[i : i + _CHUNK]
+    payload = {
+        "title": title,
+        "prose": prose,
+        "chapter_titles": chapter_ru,
+        "stream_labels": stream_ru,
+        "section_headers": {"timecodes": "Таймкоды:", "on_stream": "На стриме:"},
+    }
+
+    def _save() -> None:
+        if resume_path is None:
+            return
+        resume_path.parent.mkdir(parents=True, exist_ok=True)
+        resume_path.write_text(
+            json.dumps(out, ensure_ascii=False, indent=2) + "\n",
+            encoding="utf-8",
+        )
+        if on_progress:
+            on_progress(f"сохранил {len(out)}/{len(targets)} → {resume_path.name}")
+
+    def _ingest(chunk: list[tuple[str, str]], data: dict[str, Any]) -> list[str]:
+        locs = data.get("localizations") or data
+        if not isinstance(locs, dict):
+            raise RuntimeError("Gemini: нет localizations")
+        missing: list[str] = []
+        for code, _name in chunk:
+            item = locs.get(code) or locs.get(code.replace("-", "_"))
+            if not isinstance(item, dict):
+                missing.append(code)
+                continue
+            t = _clip_title(str(item.get("title") or "").strip())
+            p = str(item.get("prose") or prose).strip()
+            ch_labels = item.get("chapter_titles") or chapter_ru
+            st_labels = item.get("stream_labels") or stream_ru
+            if not isinstance(ch_labels, list):
+                ch_labels = chapter_ru
+            if not isinstance(st_labels, list):
+                st_labels = stream_ru
+            ch_labels = [str(x) for x in ch_labels[: len(chapter_ru)]]
+            while len(ch_labels) < len(chapter_ru):
+                ch_labels.append(chapter_ru[len(ch_labels)])
+            st_labels = [str(x) for x in st_labels[: len(stream_ru)]]
+            while len(st_labels) < len(stream_ru):
+                st_labels.append(stream_ru[len(st_labels)])
+            tc_h = str(item.get("timecodes_header") or "Timestamps:").strip() or "Timestamps:"
+            st_h = str(item.get("on_stream_header") or "On stream:").strip() or "On stream:"
+            d = _rebuild_description(
+                p,
+                chapters,
+                stream,
+                tc_head=tc_h if tc_h.endswith(":") else tc_h + ":",
+                stream_head=st_h if st_h.endswith(":") else st_h + ":",
+                chapter_labels=ch_labels,
+                stream_labels=st_labels,
+            )
+            if not t or not d:
+                missing.append(code)
+                continue
+            out[code] = {"title": t, "description": d}
+        return missing
+
+    def _ask(chunk: list[tuple[str, str]]) -> dict[str, Any]:
         codes = [c for c, _ in chunk]
         names = ", ".join(f"{code} ({name})" for code, name in chunk)
-        if on_progress:
-            on_progress(
-                f"перевод Gemini [{n}/{total}]: {', '.join(codes)} "
-                f"(таймаут {_GEMINI_TIMEOUT_MS // 1000}с)…"
-            )
-        payload = {
-            "title": title,
-            "prose": prose,
-            "chapter_titles": chapter_ru,
-            "stream_labels": stream_ru,
-            "section_headers": {"timecodes": "Таймкоды:", "on_stream": "На стриме:"},
-        }
         prompt = f"""Ты локализатор YouTube. Исходный язык — русский.
 Переведи поля на языки: {names}.
 
@@ -399,52 +469,49 @@ def translate_packaging(
 Исходник JSON:
 {json.dumps(payload, ensure_ascii=False)}
 """
-        data = _gemini_json(prompt)
+        return _gemini_json(prompt)
+
+    if on_progress:
+        on_progress(
+            f"перевод Gemini: {len(pending)} языков одним запросом "
+            f"({', '.join(c for c, _ in pending[:6])}…)"
+        )
+    leftover = list(pending)
+    try:
+        missing_codes = _ingest(leftover, _ask(leftover))
+        leftover = [(c, n) for c, n in leftover if c in set(missing_codes)]
+        _save()
+        if leftover and on_progress:
+            on_progress(
+                f"добираю {len(leftover)} локалей: {', '.join(c for c, _ in leftover)}"
+            )
+    except Exception as exc:
         if on_progress:
-            on_progress(f"ok [{n}/{total}]: {', '.join(codes)}")
-        locs = data.get("localizations") or data
-        if not isinstance(locs, dict):
-            raise RuntimeError("Gemini: нет localizations")
-        for code, _name in chunk:
-            item = locs.get(code) or locs.get(code.replace("-", "_"))
-            if not isinstance(item, dict):
-                raise RuntimeError(f"Gemini не вернул локаль {code}")
-            t = _clip_title(str(item.get("title") or "").strip())
-            p = str(item.get("prose") or prose).strip()
-            ch_labels = item.get("chapter_titles") or chapter_ru
-            st_labels = item.get("stream_labels") or stream_ru
-            if not isinstance(ch_labels, list):
-                ch_labels = chapter_ru
-            if not isinstance(st_labels, list):
-                st_labels = stream_ru
-            ch_labels = [str(x) for x in ch_labels[: len(chapter_ru)]]
-            while len(ch_labels) < len(chapter_ru):
-                ch_labels.append(chapter_ru[len(ch_labels)])
-            st_labels = [str(x) for x in st_labels[: len(stream_ru)]]
-            while len(st_labels) < len(stream_ru):
-                st_labels.append(stream_ru[len(st_labels)])
-            tc_h = str(item.get("timecodes_header") or "Timestamps:").strip() or "Timestamps:"
-            st_h = str(item.get("on_stream_header") or "On stream:").strip() or "On stream:"
-            d = _rebuild_description(
-                p,
-                chapters,
-                stream,
-                tc_head=tc_h if tc_h.endswith(":") else tc_h + ":",
-                stream_head=st_h if st_h.endswith(":") else st_h + ":",
-                chapter_labels=ch_labels,
-                stream_labels=st_labels,
+            on_progress(f"один запрос не прошёл ({exc}) — два параллельных")
+        leftover = list(pending)
+
+    if leftover:
+        mid = max(1, (len(leftover) + 1) // 2)
+        halves = [leftover[:mid], leftover[mid:]]
+        halves = [h for h in halves if h]
+        errors: list[str] = []
+        with ThreadPoolExecutor(max_workers=len(halves)) as pool:
+            futs = [pool.submit(_ask, half) for half in halves]
+            for half, fut in zip(halves, futs):
+                try:
+                    _ingest(half, fut.result())
+                except Exception as exc:
+                    errors.append(f"{', '.join(c for c, _ in half)}: {exc}")
+        _save()
+        still = [(c, n) for c, n in leftover if c not in out]
+        if still:
+            detail = "; ".join(errors) or "нет JSON по языкам"
+            raise RuntimeError(
+                f"Gemini не перевёл: {', '.join(c for c, _ in still)} ({detail})"
             )
-            if not t or not d:
-                raise RuntimeError(f"Пустой перевод для {code}")
-            out[code] = {"title": t, "description": d}
-        if resume_path is not None:
-            resume_path.parent.mkdir(parents=True, exist_ok=True)
-            resume_path.write_text(
-                json.dumps(out, ensure_ascii=False, indent=2) + "\n",
-                encoding="utf-8",
-            )
-            if on_progress:
-                on_progress(f"сохранил {len(out)}/{len(targets)} → {resume_path.name}")
+
+    if on_progress:
+        on_progress(f"ok: {len(out)} локалей")
     return out
 
 
@@ -558,7 +625,7 @@ def push_localizations(
     description: str | None = None,
     tags: list[str] | None = None,
     category_id: str | None = None,
-    default_language: str = "ru",
+    default_language: str = DEFAULT_YT_LANGUAGE,
     force_login: bool = False,
     on_progress: ProgressCb = None,
 ) -> dict[str, Any]:
@@ -585,7 +652,9 @@ def push_localizations(
         )
     video = items[0]
     snippet = video.setdefault("snippet", {})
-    snippet["defaultLanguage"] = default_language
+    lang = (default_language or DEFAULT_YT_LANGUAGE).strip() or DEFAULT_YT_LANGUAGE
+    snippet["defaultLanguage"] = lang
+    snippet["defaultAudioLanguage"] = lang
     if title:
         snippet["title"] = title[:100]
         if on_progress:
