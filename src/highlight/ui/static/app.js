@@ -329,12 +329,13 @@ async function startShortlist(streamId, url) {
   });
 }
 
-async function startDraft(streamId) {
+async function startDraft(streamId, skipDone) {
   if (!streamId) return null;
   return startJob("/api/jobs/short-draft", {
     stream_id: streamId,
     video_encoder: videoEncoder(),
     asr_engine: asrEngine(),
+    skip_done: skipDone !== false,
   });
 }
 
@@ -353,7 +354,9 @@ async function maybeQueueDraft(job, result) {
     || (state.selected && state.selected.id)
     || "";
   if (!streamId) return;
-  await startDraft(streamId);
+  // «Заново по всему стриму» (fresh) — черновики тоже пересобираем с нуля.
+  const force = afterShortlist && params.fresh === true;
+  await startDraft(streamId, !force);
 }
 
 function renderProjects() {
@@ -477,8 +480,8 @@ function renderShortCandidates(p) {
     const draftMark = item.has_draft ? '<span class="tag on">черновик</span>' : "";
     row.innerHTML = `<input class="short-pick" type="checkbox" ${checked ? "checked" : ""}>
       <span class="copy">
-        <strong>#${Number(item.rank)} ${esc(item.title)}</strong>${draftMark}
-        <span class="cta">${esc(item.cta || "")}</span>
+        <span class="cand-head"><strong class="cand-rank">#${Number(item.rank)}</strong> <strong class="cand-title">${esc(item.title)}</strong>${draftMark}</span>
+        <span class="cta cand-cta">${esc(item.cta || "")}</span>
         <span class="muted">${esc(item.reason || "")}</span>
       </span>
       <span class="tools">
@@ -494,11 +497,66 @@ function renderShortCandidates(p) {
     row.querySelector(".crop-button").addEventListener("click", () => {
       openGameCrop(Number(item.rank)).catch((err) => alert(err.message));
     });
+    attachCandidateTextEdit(row, item, ".cand-title", "title");
+    attachCandidateTextEdit(row, item, ".cand-cta", "cta");
     root.appendChild(row);
   }
   $("btnShort").disabled = state.shortPicks.size === 0;
   const btnDraft = $("btnShortDraft");
   if (btnDraft) btnDraft.disabled = rows.length === 0;
+}
+
+function attachCandidateTextEdit(row, item, selector, field) {
+  const el = row.querySelector(selector);
+  if (!el || !state.selected) return;
+  el.classList.add("editable");
+  el.title = field === "cta"
+    ? "Текст чёрной плашки поверх видео — нажмите, чтобы править"
+    : "Название шортса — нажмите, чтобы править";
+  el.addEventListener("click", () => {
+    if (el.dataset.editing) return;
+    el.dataset.editing = "1";
+    const input = document.createElement("input");
+    input.type = "text";
+    input.className = "inline-edit";
+    input.value = item[field] || "";
+    el.textContent = "";
+    el.appendChild(input);
+    input.focus();
+    input.select();
+    let done = false;
+    const finish = async (commit) => {
+      if (done) return;
+      done = true;
+      delete el.dataset.editing;
+      const text = input.value.trim();
+      if (commit && text && text !== (item[field] || "")) {
+        try {
+          const result = await api(
+            `/api/projects/${encodeURIComponent(state.selected.id)}/short-candidates/${Number(item.rank)}/text`,
+            { method: "POST", body: JSON.stringify({ [field]: text }) }
+          );
+          item.title = result.title;
+          item.cta = result.cta;
+          renderShortCandidates(state.selected);
+          return;
+        } catch (err) {
+          alert(err.message);
+        }
+      }
+      el.textContent = item[field] || "";
+    };
+    input.addEventListener("keydown", (event) => {
+      if (event.key === "Enter") {
+        event.preventDefault();
+        finish(true);
+      } else if (event.key === "Escape") {
+        event.preventDefault();
+        finish(false);
+      }
+    });
+    input.addEventListener("blur", () => finish(true));
+  });
 }
 
 function schedulePreviewRefresh() {

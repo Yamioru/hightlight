@@ -406,7 +406,7 @@ class ReliableBuildTests(unittest.TestCase):
             )
             self.assertFalse(_short_output_ready(dest, plan))
             (dest / "short.json").write_text(
-                '{"title": "Лего Титаник", "story": {"start": 7136.4, "end": 7160.97, "edge_debug": {"silence_split": true, "script_verify": {"ok": true}}}}',
+                '{"title": "Лего Титаник", "cta": "Лего Титаник", "story": {"start": 7136.4, "end": 7160.97, "edge_debug": {"silence_split": true, "script_verify": {"ok": true}}}}',
                 encoding="utf-8",
             )
             self.assertTrue(_short_output_ready(dest, plan))
@@ -1691,7 +1691,7 @@ class YoutubeTagsAndLocalesTests(unittest.TestCase):
             48.0,
         )
 
-    def test_plan_from_locked_draft_rejects_stale_title(self) -> None:
+    def test_plan_from_locked_draft_allows_renamed_title(self) -> None:
         from highlight.shorts import SHORT_DRAFT_DIR, plan_from_locked_draft
 
         draft = ShortPlan(
@@ -1708,6 +1708,37 @@ class YoutubeTagsAndLocalesTests(unittest.TestCase):
             cover_lines=[],
             hooks=[],
             story=_clip(12.0, 40.0, "story"),
+            rank=2,
+        )
+        with tempfile.TemporaryDirectory() as temp:
+            hl = Path(temp)
+            dest = hl / SHORT_DRAFT_DIR / "2"
+            dest.mkdir(parents=True)
+            (dest / "short.json").write_text(
+                json.dumps(draft.to_dict()), encoding="utf-8"
+            )
+            out = plan_from_locked_draft(hl, candidate)
+        # Переименование — не «другой момент»: свежий текст подхватывается.
+        self.assertEqual(out.title, "новый момент")
+        self.assertEqual((out.story.start, out.story.end), (12.0, 40.0))
+
+    def test_plan_from_locked_draft_rejects_other_moment(self) -> None:
+        from highlight.shorts import SHORT_DRAFT_DIR, plan_from_locked_draft
+
+        draft = ShortPlan(
+            title="момент",
+            description="",
+            cover_lines=[],
+            hooks=[],
+            story=_clip(12.0, 40.0, "story"),
+            rank=2,
+        )
+        candidate = ShortPlan(
+            title="момент",
+            description="",
+            cover_lines=[],
+            hooks=[],
+            story=_clip(500.0, 560.0, "story"),
             rank=2,
         )
         with tempfile.TemporaryDirectory() as temp:

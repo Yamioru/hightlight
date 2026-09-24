@@ -8,6 +8,8 @@ from highlight.config import (
     BOOKEND_MIN_SEC,
     FAREWELL_MAX_SEC,
     GREETING_MAX_SEC,
+    HOOK_CLIP_MAX,
+    HOOK_CLIP_MIN,
     HOOK_CLIP_SLACK,
     HOOK_MAX_TOTAL,
     HOOK_MIN_SPEECH_SEC,
@@ -294,20 +296,110 @@ def _hook_words(text: str) -> list[str]:
     return re.findall(r"[а-яёa-z0-9]+", (text or "").lower())
 
 
+def split_hook_phrases(text: str) -> list[str]:
+    """Break a long ASR brick into short ripped-phrase candidates."""
+    blob = re.sub(r"\s+", " ", (text or "").strip())
+    if not blob:
+        return []
+    chunks = re.split(r"(?<=[.!?…])\s+|(?:\s+[—–-]\s+)", blob)
+    phrases: list[str] = []
+    for chunk in chunks:
+        chunk = chunk.strip(" .,;:—–-")
+        words = chunk.split()
+        if not words:
+            continue
+        if len(words) <= 12:
+            if len(words) >= 2 or len(chunk) >= 6:
+                phrases.append(chunk)
+            continue
+        for i in range(0, len(words), 7):
+            piece = " ".join(words[i : i + 7])
+            if len(piece) >= 4:
+                phrases.append(piece)
+    if not phrases:
+        words = blob.split()
+        for i in range(0, len(words), 7):
+            phrases.append(" ".join(words[i : i + 7]))
+    return phrases
+
+
+def locate_quote(text: str, quote: str) -> tuple[int, int] | None:
+    """Character span of quote inside an ASR brick, or None."""
+    raw = text or ""
+    q = re.sub(r"\s+", " ", (quote or "").strip().strip("«»\"“”'`"))
+    if not raw or not q:
+        return None
+    low = raw.lower()
+    ql = q.lower()
+    idx = low.find(ql)
+    if idx >= 0:
+        return idx, idx + len(q)
+    words = _hook_words(ql)
+    for n in range(len(words), 1, -1):
+        for k in range(0, len(words) - n + 1):
+            chunk = " ".join(words[k : k + n])
+            idx = low.find(chunk)
+            if idx >= 0:
+                return idx, idx + len(chunk)
+    for phrase in split_hook_phrases(raw):
+        pl = phrase.lower()
+        if pl in ql or ql in pl:
+            idx = low.find(pl)
+            if idx >= 0:
+                return idx, idx + len(phrase)
+    return None
+
+
+def _hook_window(punch: Utterance, clip: HighlightClip) -> tuple[float, float]:
+    """Cut a ripped phrase out of a long ASR brick; keep short replicas whole."""
+    start = punch.start
+    end = punch.end
+    dur = end - start
+    cap = HOOK_CLIP_MAX + HOOK_CLIP_SLACK
+    if dur <= cap:
+        return max(0.0, start - PAD_BEFORE), end + PAD_AFTER
+    text = punch.text or ""
+    needle = (clip.hook or "").strip()
+    span = locate_quote(text, needle) if needle else None
+    if span is None and text:
+        scored = split_hook_phrases(text)
+        if scored:
+            needle = max(scored, key=lambda p: _hook_text_score(clip.hook, p) + len(p) * 0.001)
+            span = locate_quote(text, needle)
+    if span is not None and text:
+        i0, i1 = span
+        n = max(len(text), 1)
+        t0 = start + dur * (i0 / n)
+        t1 = start + dur * (i1 / n)
+        if t1 < t0:
+            t0, t1 = t1, t0
+        if t1 - t0 < HOOK_CLIP_MIN:
+            extra = (HOOK_CLIP_MIN - (t1 - t0)) / 2
+            t0 -= extra
+            t1 += extra
+        if t1 - t0 > HOOK_CLIP_MAX:
+            t1 = t0 + HOOK_CLIP_MAX
+        t0 = max(start, t0)
+        t1 = min(end, max(t0 + 0.35, t1))
+        return max(0.0, t0 - PAD_BEFORE), t1 + PAD_AFTER
+    return max(0.0, end - HOOK_CLIP_MAX - PAD_BEFORE), end + PAD_AFTER
+
+
 def snap_hooks(clips: list[HighlightClip], utterances: list[Utterance]) -> list[HighlightClip]:
-    """One finished ASR replica per hook. Do not glue neighbors or hard-cut at 4s."""
+    """One punchline per hook. Long ASR bricks are trimmed to HOOK_CLIP_MAX."""
     out: list[HighlightClip] = []
     total = 0.0
     for clip in clips:
         punch = find_hook_punchline(clip, utterances)
         if punch is None:
             continue
-        start = max(0.0, punch.start - PAD_BEFORE)
-        end = punch.end + PAD_AFTER
+        start, end = _hook_window(punch, clip)
+        long_brick = (punch.end - punch.start) > (HOOK_CLIP_MAX + HOOK_CLIP_SLACK)
         end = clamp_end_before_next(
             end,
-            punch.end,
+            punch.end if not long_brick else end,
             next_utterance_after(utterances, punch.end, exclude_id=punch.id),
+            keep_full=not long_brick,
             bleed=HOOK_SYLLABLE_BLEED,
         )
         made = HighlightClip(
@@ -355,7 +447,9 @@ def hook_has_speech(clip: HighlightClip, utterances: list[Utterance]) -> bool:
     ]
     if not speech:
         return False
-    spoken = sum(max(0.0, u.end - u.start) for u in speech)
+    spoken = sum(
+        max(0.0, min(u.end, clip.end) - max(u.start, clip.start)) for u in speech
+    )
     if spoken < HOOK_MIN_SPEECH_SEC:
         return False
     dur = max(clip.duration, 0.01)

@@ -282,35 +282,40 @@ def complete_stream_meta(
 
 
 def extract_meta(url: str) -> tuple[VideoMeta, dict]:
-    opts = {
-        **_ydl_base(),
-        "skip_download": True,
-        "extract_flat": False,
-    }
-    with yt_dlp.YoutubeDL(opts) as ydl:
-        info = ydl.extract_info(url, download=False)
-    if not info:
-        raise RuntimeError("Не удалось получить метаданные видео.")
-    if info.get("_type") == "playlist":
-        entries = [e for e in (info.get("entries") or []) if e]
-        if not entries:
-            raise RuntimeError("Плейлист пустой.")
-        info = entries[0]
-    cid, cname = category_from_ydl(info)
-    meta = VideoMeta(
-        id=str(info.get("id") or ""),
-        title=str(info.get("title") or "stream"),
-        duration=float(info.get("duration") or 0),
-        url=url,
-        uploader=str(info.get("uploader") or info.get("channel") or ""),
-        webpage_url=str(info.get("webpage_url") or url),
-        category_id=cid,
-        category_name=cname,
-        upload_date=upload_date_from_ydl(info),
-    )
-    if not meta.id:
-        raise RuntimeError("У видео нет id.")
-    return meta, info
+    from highlight.retry import retry_call
+
+    def _once() -> tuple[VideoMeta, dict]:
+        opts = {
+            **_ydl_base(),
+            "skip_download": True,
+            "extract_flat": False,
+        }
+        with yt_dlp.YoutubeDL(opts) as ydl:
+            info = ydl.extract_info(url, download=False)
+        if not info:
+            raise RuntimeError("Не удалось получить метаданные видео.")
+        if info.get("_type") == "playlist":
+            entries = [e for e in (info.get("entries") or []) if e]
+            if not entries:
+                raise RuntimeError("Плейлист пустой.")
+            info = entries[0]
+        cid, cname = category_from_ydl(info)
+        meta = VideoMeta(
+            id=str(info.get("id") or ""),
+            title=str(info.get("title") or "stream"),
+            duration=float(info.get("duration") or 0),
+            url=url,
+            uploader=str(info.get("uploader") or info.get("channel") or ""),
+            webpage_url=str(info.get("webpage_url") or url),
+            category_id=cid,
+            category_name=cname,
+            upload_date=upload_date_from_ydl(info),
+        )
+        if not meta.id:
+            raise RuntimeError("У видео нет id.")
+        return meta, info
+
+    return retry_call(_once, attempts=4, base=3.0, label="метаданные YouTube")
 
 
 def _caption_tracks(info: dict) -> list[tuple[int, dict]]:
@@ -494,32 +499,39 @@ def _downloaded_audio_file(dest: Path, info: dict | None) -> Path:
 
 
 def download_audio(url: str, dest: Path) -> Path:
+    from highlight.retry import retry_call
+
     dest.parent.mkdir(parents=True, exist_ok=True)
-    last_err: BaseException | None = None
-    raw: Path | None = None
-    for clients in (None, ["android"]):
-        outtmpl = str(dest.with_suffix(""))
-        opts = {
-            **_ydl_opts(quiet=False, player_clients=clients),
-            "format": _AUDIO_FORMAT,
-            "outtmpl": outtmpl + ".%(ext)s",
-            "noprogress": False,
-        }
-        try:
-            with yt_dlp.YoutubeDL(opts) as ydl:
-                info = ydl.extract_info(url, download=True)
-            raw = _downloaded_audio_file(dest, info)
-            break
-        except Exception as exc:
-            last_err = exc
-            if clients is None and _is_forbidden(exc):
-                continue
-            raise
-    if raw is None:
-        raise RuntimeError(
-            "YouTube отдал 403 на аудио. Обновите yt-dlp или задайте "
-            "YT_COOKIES / YT_COOKIES_FROM_BROWSER."
-        ) from last_err
+
+    def _download_raw() -> Path:
+        last_err: BaseException | None = None
+        raw: Path | None = None
+        for clients in (None, ["android"]):
+            outtmpl = str(dest.with_suffix(""))
+            opts = {
+                **_ydl_opts(quiet=False, player_clients=clients),
+                "format": _AUDIO_FORMAT,
+                "outtmpl": outtmpl + ".%(ext)s",
+                "noprogress": False,
+            }
+            try:
+                with yt_dlp.YoutubeDL(opts) as ydl:
+                    info = ydl.extract_info(url, download=True)
+                raw = _downloaded_audio_file(dest, info)
+                break
+            except Exception as exc:
+                last_err = exc
+                if clients is None and _is_forbidden(exc):
+                    continue
+                raise
+        if raw is None:
+            raise RuntimeError(
+                "YouTube отдал 403 на аудио. Обновите yt-dlp или задайте "
+                "YT_COOKIES / YT_COOKIES_FROM_BROWSER."
+            ) from last_err
+        return raw
+
+    raw = retry_call(_download_raw, attempts=4, base=4.0, label="скачивание аудио")
     ffmpeg = which_ffmpeg()
     wav = dest.with_suffix(".wav")
     run_cmd(
@@ -537,6 +549,7 @@ def download_audio(url: str, dest: Path) -> Path:
             str(wav),
         ],
         capture=True,
+        retries=2,
     )
     return wav
 

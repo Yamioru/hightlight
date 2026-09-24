@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import json
 import re
+import time
 from concurrent.futures import ThreadPoolExecutor, TimeoutError as FuturesTimeout
 from pathlib import Path
 from typing import Any, Callable
@@ -21,6 +22,7 @@ from highlight.config import (
     parse_json_loose,
     sleep_backoff,
 )
+from highlight.gemini_limit import GATE, classify_quota
 
 # YouTube auto-dubbing language catalog (Help Center matrix), excl. Russian default.
 # Codes are BCP-47 for videos.localizations. From Russian audio YouTube usually
@@ -99,7 +101,15 @@ def youtube_service(*, force_login: bool = False):
         creds = Credentials.from_authorized_user_file(str(tok), YT_SCOPES)
     if not creds or not creds.valid:
         if creds and creds.expired and creds.refresh_token:
-            creds.refresh(Request())
+            try:
+                creds.refresh(Request())
+            except Exception as exc:
+                msg = str(exc).lower()
+                if "invalid_grant" in msg:
+                    raise
+                # Transient refresh flake — one more try after a short pause.
+                time.sleep(2.0)
+                creds.refresh(Request())
         else:
             flow = InstalledAppFlow.from_client_secrets_file(
                 str(oauth_client_path()), YT_SCOPES
@@ -222,7 +232,10 @@ def _gemini_json(prompt: str, *, temperature: float = 0.2) -> dict[str, Any]:
     global _logged_localize_model
     client = _client()
     last_err: Exception | None = None
-    for model in _localize_models():
+    models = _localize_models()
+    for model in models:
+        if model not in GATE.ready(models):
+            continue
         use_temp = True
         thinking = True
         for attempt in range(3):
@@ -285,9 +298,13 @@ def _gemini_json(prompt: str, *, temperature: float = 0.2) -> dict[str, Any]:
                     use_temp = False
                     continue
                 if "429" in msg or "resource exhausted" in msg or "quota" in msg:
-                    sleep_backoff(attempt, base=6.0)
-                    continue
+                    quota = classify_quota(exc)
+                    if quota:
+                        kind, wait_s = quota
+                        GATE.block(model, kind, wait_s)
+                    break
                 if "not found" in msg or ("invalid" in msg and "model" in msg):
+                    GATE.skip_missing(model)
                     break
                 if "timeout" in msg or "timed out" in msg:
                     break

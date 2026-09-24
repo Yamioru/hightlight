@@ -260,6 +260,33 @@ def _preview_payload(
 
 def _shorts_payload(hl: Path, stream_id: str = "") -> list[dict[str, Any]]:
     rows = load_shorts_index(hl)
+    # Union with on-disk dirs: a manual 1080p rebuild rewrites shorts.json,
+    # and older finals must not vanish from the UI while their files exist.
+    known_dirs = {str(row["dir"]) for row in rows}
+    extras: list[dict[str, Any]] = []
+    hero = hl / "short"
+    if "short" not in known_dirs and (hero / "short.mp4").is_file():
+        extras.append(
+            {"rank": 1, "include_hooks": True, "dir": "short", "title": ""}
+        )
+    shorts_root = hl / "shorts"
+    if shorts_root.is_dir():
+        for child in sorted(shorts_root.iterdir(), key=lambda p: p.name):
+            if not child.is_dir() or not child.name.isdigit():
+                continue
+            rel = f"shorts/{child.name}"
+            if rel in known_dirs or not (child / "short.mp4").is_file():
+                continue
+            extras.append(
+                {
+                    "rank": int(child.name),
+                    "include_hooks": False,
+                    "dir": rel,
+                    "title": "",
+                }
+            )
+    if extras:
+        rows = sorted([*rows, *extras], key=lambda r: int(r["rank"]))
     out: list[dict[str, Any]] = []
     for row in rows:
         folder = hl / str(row["dir"])

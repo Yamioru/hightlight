@@ -325,6 +325,8 @@ def upload_mp4(
     on_progress: ProgressCb = None,
 ) -> str:
     """Resumable videos.insert. Does not run unless the caller asked."""
+    from highlight.retry import retry_call
+
     if not media.is_file():
         raise RuntimeError(f"Нет файла для загрузки: {media}")
     priv = (privacy or "unlisted").strip().lower()
@@ -335,7 +337,6 @@ def upload_mp4(
         priv = "private"
     if on_progress:
         on_progress("OAuth YouTube…")
-    yt = youtube_service(force_login=force_login)
     fitted = fit_youtube_tags(tags if tags is not None else load_youtube_tags())
     status: dict[str, Any] = {
         "privacyStatus": priv,
@@ -355,34 +356,46 @@ def upload_mp4(
         },
         "status": status,
     }
-    media_body = MediaFileUpload(
-        str(media),
-        mimetype="video/mp4",
-        resumable=True,
-        chunksize=8 * 1024 * 1024,
+
+    def _insert() -> str:
+        yt = youtube_service(force_login=force_login)
+        media_body = MediaFileUpload(
+            str(media),
+            mimetype="video/mp4",
+            resumable=True,
+            chunksize=8 * 1024 * 1024,
+        )
+        if on_progress:
+            on_progress(f"загружаю {media.name} ({media.stat().st_size / 1e6:.1f} МБ)…")
+        request = yt.videos().insert(
+            part="snippet,status",
+            body=body,
+            media_body=media_body,
+        )
+        response = None
+        last_pct = -1
+        try:
+            while response is None:
+                status_chunk, response = request.next_chunk()
+                if status_chunk is not None and on_progress:
+                    pct = int(status_chunk.progress() * 100)
+                    if pct != last_pct and pct % 5 == 0:
+                        last_pct = pct
+                        on_progress(f"загрузка {pct}%")
+        except HttpError as exc:
+            raise RuntimeError(f"YouTube videos.insert: {exc}") from exc
+        vid = str((response or {}).get("id") or "")
+        if not vid:
+            raise RuntimeError("YouTube не вернул id после загрузки.")
+        return vid
+
+    vid = retry_call(
+        _insert,
+        attempts=4,
+        base=5.0,
+        label="videos.insert",
+        on_progress=on_progress,
     )
-    if on_progress:
-        on_progress(f"загружаю {media.name} ({media.stat().st_size / 1e6:.1f} МБ)…")
-    request = yt.videos().insert(
-        part="snippet,status",
-        body=body,
-        media_body=media_body,
-    )
-    response = None
-    last_pct = -1
-    try:
-        while response is None:
-            status, response = request.next_chunk()
-            if status is not None and on_progress:
-                pct = int(status.progress() * 100)
-                if pct != last_pct and pct % 5 == 0:
-                    last_pct = pct
-                    on_progress(f"загрузка {pct}%")
-    except HttpError as exc:
-        raise RuntimeError(f"YouTube videos.insert: {exc}") from exc
-    vid = str((response or {}).get("id") or "")
-    if not vid:
-        raise RuntimeError("YouTube не вернул id после загрузки.")
     if on_progress:
         on_progress(f"залито: https://youtu.be/{vid}")
     return vid
@@ -395,6 +408,8 @@ def wait_until_processed(
     on_progress: ProgressCb = None,
 ) -> str:
     """Return uploadStatus: processed / uploaded / rejected / …"""
+    from highlight.retry import is_transient
+
     yt = youtube_service(force_login=False)
     deadline = time.time() + timeout_sec
     last = ""
@@ -402,10 +417,20 @@ def wait_until_processed(
         try:
             resp = yt.videos().list(part="status,processingDetails", id=video_id).execute()
         except HttpError as exc:
+            if is_transient(exc):
+                if on_progress:
+                    on_progress(f"videos.list временно недоступен: {exc}")
+                time.sleep(8.0)
+                continue
             raise RuntimeError(f"YouTube videos.list: {exc}") from exc
         items = resp.get("items") or []
         if not items:
-            raise RuntimeError(f"Видео {video_id} не найдено сразу после загрузки.")
+            # Processing index lag — wait, don't abort overnight.
+            if on_progress and last != "missing":
+                on_progress(f"видео {video_id} ещё не в API — жду…")
+                last = "missing"
+            time.sleep(8.0)
+            continue
         status = str((items[0].get("status") or {}).get("uploadStatus") or "")
         proc = (items[0].get("processingDetails") or {}).get("processingStatus") or ""
         if status != last and on_progress:
@@ -453,8 +478,10 @@ def upload_and_package(
     package: bool = True,
     publish_at: str | None = None,
     on_progress: ProgressCb = None,
+    existing_video_id: str | None = None,
 ) -> str:
     """Upload mp4, then optionally the existing localize/thumbnail pipeline."""
+    from highlight.retry import retry_call
     from highlight.yt_localize import localize_video_from_title_file
 
     if not title_file.is_file():
@@ -462,19 +489,27 @@ def upload_and_package(
     title, description = parse_title_file(title_file)
     tag_list = resolve_upload_tags(title_file)
     category_id = resolve_upload_category(title_file)
-    vid = upload_mp4(
-        media,
-        title=title,
-        description=description,
-        privacy=privacy,
-        tags=tag_list,
-        category_id=category_id,
-        publish_at=publish_at,
-        on_progress=on_progress,
-    )
+    existing = (existing_video_id or "").strip()
+    if existing:
+        vid = existing
+        if on_progress:
+            on_progress(f"уже залито ранее: https://youtu.be/{vid} — пропускаю upload")
+    else:
+        vid = upload_mp4(
+            media,
+            title=title,
+            description=description,
+            privacy=privacy,
+            tags=tag_list,
+            category_id=category_id,
+            publish_at=publish_at,
+            on_progress=on_progress,
+        )
     if is_highlight and highlight_dir is not None:
+        from highlight.config import save_highlight_youtube_id
         from highlight.shorts import sync_short_highlight_link
 
+        save_highlight_youtube_id(highlight_dir, vid)
         synced = sync_short_highlight_link(highlight_dir, vid)
         if synced is not None and on_progress:
             on_progress(f"ссылка в шортсе → {synced.name}")
@@ -492,18 +527,27 @@ def upload_and_package(
         guess = title_file.with_name("cover.jpg")
         cover_path = guess if guess.is_file() else None
     try:
-        localize_video_from_title_file(
-            vid,
-            title_file,
-            cover=cover_path,
-            upload_cover=False,
-            tags=tag_list,
+
+        def _localize() -> None:
+            localize_video_from_title_file(
+                vid,
+                title_file,
+                cover=cover_path,
+                upload_cover=False,
+                tags=tag_list,
+                on_progress=on_progress,
+            )
+
+        retry_call(
+            _localize,
+            attempts=4,
+            base=5.0,
+            label="упаковка (переводы)",
             on_progress=on_progress,
         )
     except Exception as exc:
         if on_progress:
-            on_progress(f"упаковка (переводы) не прошла: {exc}")
-        raise
+            on_progress(f"упаковка (переводы) не прошла — продолжаю без неё: {exc}")
     if cover_path is not None and cover_path.is_file():
         try:
             upload_thumbnail_retry(vid, cover_path, on_progress=on_progress)

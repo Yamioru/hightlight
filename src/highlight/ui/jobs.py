@@ -15,6 +15,7 @@ from zoneinfo import ZoneInfo
 
 _ANSI = re.compile(r"\x1b\[[0-9;?]*[ -/]*[@-~]|\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)")
 _RESUMABLE_KINDS = frozenset({"run", "short_draft", "short", "shortlist"})
+_AUTO_RETRY_KINDS = frozenset({"run", "short_draft", "short", "shortlist", "upload", "package"})
 _LOG_STAMP = re.compile(r"^\[\d{2}:\d{2}:\d{2}\]\s")
 try:
     _MSK = ZoneInfo("Europe/Moscow")
@@ -182,10 +183,9 @@ class JobRunner:
         self._queue: deque[str] = deque()
         self._cv = threading.Condition(self._lock)
         self._current: str | None = None
+        self._root = storage_dir.expanduser().resolve() if storage_dir is not None else None
         self._storage = (
-            storage_dir.expanduser().resolve() / ".ui_jobs.json"
-            if storage_dir is not None
-            else None
+            self._root / ".ui_jobs.json" if self._root is not None else None
         )
         self._persist_lock = threading.Lock()
         self._last_persist = 0.0
@@ -348,6 +348,8 @@ class JobRunner:
     def _execute(self, job: Job) -> None:
         job.status = "running"
         job.started = time.time()
+        job.finished = None
+        job.error = ""
         self._persist()
         queued_already = any("ожидание очереди" in line for line in job.log)
         with self._lock:
@@ -356,7 +358,10 @@ class JobRunner:
                 for jid in self._queue
                 if jid in self._jobs
             ]
-        if queued_already or waiting:
+        used = int(job.params.get("_auto_retries") or 0)
+        if used:
+            job.emit(f"— {job.label} (повтор {used})")
+        elif queued_already or waiting:
             extra = f"; ещё ждут: {', '.join(waiting)}" if waiting else ""
             job.emit(f"— {job.label} (из очереди{extra})")
         else:
@@ -372,6 +377,7 @@ class JobRunner:
         log_io = _LogIO(progress, fallback=None)
         old_out, old_err = sys.stdout, sys.stderr
         patched: list[tuple[Any, Any]] = []
+        retrying = False
         try:
             sys.stdout = log_io  # type: ignore[assignment]
             sys.stderr = log_io  # type: ignore[assignment]
@@ -403,6 +409,12 @@ class JobRunner:
                 job.status = "cancelled"
                 job.error = ""
                 job.emit("остановлено")
+            elif self._schedule_auto_retry(job, exc):
+                retrying = True
+            elif job.status == "cancelled" or job._cancel.is_set():
+                # Cancelled while waiting for an auto-retry cooldown.
+                job.status = "cancelled"
+                job.error = ""
             else:
                 job.status = "error"
                 job.error = str(exc)
@@ -415,11 +427,150 @@ class JobRunner:
                     pass
             sys.stdout = old_out
             sys.stderr = old_err
-            job.finished = time.time()
+            if not retrying:
+                job.finished = time.time()
+                job._run = None
             with job._cv:
                 job._cv.notify_all()
-            job._run = None
             self._persist()
+
+    def _work_dir_for(self, job: Job) -> Path | None:
+        if self._root is None:
+            return None
+        sid = job.stream_id()
+        if sid:
+            return self._root / sid
+        return None
+
+    def _rebuild_run(
+        self, job: Job
+    ) -> Callable[[ProgressCb], dict[str, Any] | None] | None:
+        """Rebuild runner from params so from_cache / flags take effect."""
+        if self._root is None:
+            return None
+        params = job.params
+        kind = job.kind
+        try:
+            if kind == "run":
+                url = str(params.get("url") or "").strip()
+                if not url:
+                    return None
+                return run_assemble(
+                    url=url,
+                    output_root=self._root,
+                    quality=int(params.get("quality") or 1080),
+                    keep_plan=bool(params.get("keep_plan")),
+                    from_cache=bool(params.get("from_cache")),
+                    no_short=bool(params.get("no_short")),
+                    no_cover=bool(params.get("no_cover")),
+                    skip_download=bool(params.get("skip_download")),
+                    video_encoder=str(params.get("video_encoder") or "gpu"),
+                    asr_engine=str(params.get("asr_engine") or "whisper"),
+                )
+            if kind == "short_draft":
+                sid = str(params.get("stream_id") or "").strip()
+                if not sid:
+                    return None
+                return run_short_draft(
+                    output_root=self._root,
+                    stream_id=sid,
+                    video_encoder=str(params.get("video_encoder") or "gpu"),
+                    asr_engine=str(params.get("asr_engine") or "whisper"),
+                    skip_done=bool(params.get("skip_done", True)),
+                )
+            if kind == "short":
+                sid = str(params.get("stream_id") or "").strip()
+                if not sid:
+                    return None
+                ranks = params.get("selected_ranks") or []
+                return run_short(
+                    output_root=self._root,
+                    stream_id=sid,
+                    quality=int(params.get("quality") or 1080),
+                    fresh=bool(params.get("fresh")),
+                    skip_download=bool(params.get("skip_download")),
+                    no_cover=bool(params.get("no_cover")),
+                    highlight_id=params.get("highlight_id"),
+                    selected_ranks=[int(r) for r in ranks] if ranks else None,
+                    video_encoder=str(params.get("video_encoder") or "gpu"),
+                    asr_engine=str(params.get("asr_engine") or "whisper"),
+                )
+            if kind == "shortlist":
+                return run_shortlist(
+                    output_root=self._root,
+                    stream_id=str(params.get("stream_id") or ""),
+                    url=str(params.get("url") or ""),
+                    fresh=bool(params.get("fresh")),
+                )
+        except Exception:
+            return None
+        # upload / package: keep existing callable (paths already closed over)
+        return None
+
+    def _schedule_auto_retry(self, job: Job, exc: BaseException) -> bool:
+        from highlight.retry import (
+            JOB_AUTO_RETRY_MAX,
+            invalidate_stage_artifacts,
+            is_suspect,
+            job_retry_delay,
+            should_auto_retry_job,
+        )
+
+        if job.kind not in _AUTO_RETRY_KINDS:
+            return False
+        if not should_auto_retry_job(exc):
+            return False
+        used = int(job.params.get("_auto_retries") or 0)
+        if used >= JOB_AUTO_RETRY_MAX:
+            job.emit(
+                f"бюджет повторов исчерпан ({JOB_AUTO_RETRY_MAX}) — останавливаюсь"
+            )
+            return False
+        delay = job_retry_delay(used)
+        kind = "подозрительный" if is_suspect(exc) else "временный"
+        job.emit(
+            f"{kind} сбой; жду {delay:.0f}с, затем повтор с кэшем "
+            f"({used + 1}/{JOB_AUTO_RETRY_MAX}): {exc}"
+        )
+        end = time.monotonic() + delay
+        while time.monotonic() < end:
+            if job._cancel.is_set():
+                job.status = "cancelled"
+                job.error = ""
+                job.emit("остановлено во время ожидания повтора")
+                return False
+            time.sleep(min(0.5, max(0.0, end - time.monotonic())))
+        if job._cancel.is_set():
+            job.status = "cancelled"
+            job.error = ""
+            job.emit("остановлено во время ожидания повтора")
+            return False
+
+        job.params["_auto_retries"] = used + 1
+        if job.kind in {"run", "short", "short_draft", "shortlist"}:
+            job.params["from_cache"] = True
+        work = self._work_dir_for(job)
+        if work is not None:
+            removed = invalidate_stage_artifacts(work, exc)
+            if removed:
+                job.emit(f"сбросил кэш стадии: {', '.join(removed)}")
+        rebuilt = self._rebuild_run(job)
+        if rebuilt is not None:
+            job._run = rebuilt
+        if job._run is None:
+            return False
+
+        job.status = "queued"
+        job.error = ""
+        job.finished = None
+        job.started = None
+        job.cancel_requested = False
+        job._cancel.clear()
+        with self._cv:
+            self._queue.append(job.id)
+            self._cv.notify_all()
+        job.emit(f"повтор {used + 1}/{JOB_AUTO_RETRY_MAX} в очереди")
+        return True
 
     def _load(self) -> None:
         if self._storage is None or not self._storage.is_file():
@@ -730,10 +881,16 @@ def run_upload_bundle(
             except ValueError:
                 parsed_day = None
         slots = plan_publish_slots(
-            n_shorts, stream_id=stream_id, base_date=parsed_day
+            n_shorts,
+            stream_id=stream_id,
+            base_date=parsed_day,
+            ranks=[int(r["rank"]) for r in index],
         )
         log(slots["quota_note"])
         log(f"хайлайт слот: {slots['highlight']['label']}")
+        from highlight.config import load_highlight_youtube_id
+
+        existing_hl = load_highlight_youtube_id(highlight_dir)
         hl_vid = upload_and_package(
             media,
             title_file,
@@ -744,6 +901,7 @@ def run_upload_bundle(
             package=package,
             publish_at=slots["highlight"]["at_utc"],
             on_progress=log,
+            existing_video_id=existing_hl or None,
         )
         record_highlight_slot(
             stream_id,

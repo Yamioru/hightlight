@@ -1,7 +1,9 @@
 from __future__ import annotations
 
 import re
+import threading
 import time
+from concurrent.futures import ThreadPoolExecutor, as_completed
 from typing import Any
 
 from google import genai
@@ -13,6 +15,7 @@ from highlight.config import (
     FAREWELL_WINDOW_SEC,
     GREETING_MAX_SEC,
     GREETING_WINDOW_SEC,
+    HOOK_CLIP_MAX,
     HOOK_MAX_TOTAL,
     HOOK_MIN_TOTAL,
     NEIGHBOR_GAP,
@@ -29,11 +32,19 @@ from highlight.config import (
     apply_short_highlight_link,
     WINDOW_OVERLAP,
     WINDOW_SEC,
+    check_cancelled,
     format_ts_short,
     gemini_api_key,
+    gemini_map_concurrency,
     gemini_models,
     parse_json_loose,
     sleep_backoff,
+)
+from highlight.gemini_limit import (
+    GATE as _GEMINI_LIMITS,
+    classify_quota,
+    next_fallback,
+    sleep_until,
 )
 from highlight.models import (
     Candidate,
@@ -43,7 +54,14 @@ from highlight.models import (
     ShortPlan,
     Utterance,
 )
-from highlight.snap import edge_text, find_utterance_at, snap_bookend, snap_range
+from highlight.snap import (
+    edge_text,
+    find_utterance_at,
+    locate_quote,
+    snap_bookend,
+    snap_range,
+    split_hook_phrases,
+)
 from highlight.topics import skip_prompt_block, utterance_hits_topic
 
 
@@ -104,8 +122,8 @@ MAP_PROMPT = """Ты редактор хайлайтов русскоязычн�
 
 Игнорируй гринд, AFK, лут/смерти без реакции стримера, голое чтение чата, речь игры.
 
-Нужны: (1) истории/монологи стримера (speech_kind=original), (2) яркие вспышки — ор, ржака, тильт, панчлайн, смешной ответ чату.
-События laughter/scream повышают шанс funny/rage.
+Нужны: (1) истории/монологи стримера (speech_kind=original), (2) яркие вспышки — смешная/кринжовая/тильтовая ФРАЗА стримера.
+laughter/scream в events — только бонус к уже смешному тексту. Не делай клип из одного смеха, крика или тишины без слов.
 
 Верни JSON:
 {{
@@ -124,7 +142,7 @@ MAP_PROMPT = """Ты редактор хайлайтов русскоязычн�
 Правила:
 - start_id и end_id — целые реплики, нельзя середину фразы.
 - story только если speech_kind=original (не chat_read, не game_vo).
-- funny/rage можно на chat_reply + laughter/scream.
+- funny/rage — по словам стримера. Смех/ор рядом усиливают, но без фразы кандидата нет.
 - Не включай приветствие/прощание (это отдельный шаг).
 - Максимум 8 кандидатов. Пустой список, если в окне ничего нет.
 - score от 0 до 1. Не выдумывай id.
@@ -156,7 +174,9 @@ end_id не дальше чем на 4 реплики от start_id (всего 
 
 HOOK_PROMPT = """Ты монтируешь холодное открытие хайлайта русскоязычного стрима: 10–20 секунд коротких нарезков, как превью ролика.
 
-Это ОТДЕЛЬНО от историй середины. Нужны фразы, вырванные из контекста: смешно УСЛЫШАТЬ, кринжово, стыдно, ор на ровном месте.
+Это ОТДЕЛЬНО от историй середины. Нужны фразы, ВЫРВАННЫЕ из контекста: смешно УСЛЫШАТЬ, кринжово, стыдно, абсурд на ровном месте.
+
+Каждый [id] — это кусок ASR на ~20 секунд, НЕ одна фраза. Внутри «текст» и готовые «куски» a) b) c). Бери ОДИН короткий кусок (2–12 слов), не весь кирпич.
 
 Калибр энергии (примеры ТОНА, не чеклист мемов):
 - «я сосал» — короткое стыдное признание. Если стример буквально так сказал — бери в приоритете.
@@ -174,9 +194,10 @@ HOOK_PROMPT = """Ты монтируешь холодное открытие х�
 - rage — короткий тильт / угроза монитору
 
 Правила:
-- Только id из списка. Одна реплика или две соседние.
+- Только id из списка. quote — точные слова из «текст» этого id (лучше скопируй кусок a/b/c).
+- Одна вырванная фраза, не две соседние реплики и не весь 20-секундный кирпич.
 - Каждая фраза закончена (не середина слова).
-- Только живая речь стримера: слышны слова. Не бери тишину, геймплей без реплики, пение/фон без панчлайна.
+- Только живая речь: слышны слова. Смех/ор (events) — бонус к смешной фразе, сами по себе хук не являются.
 - 6–8 кусков в РЕДАКЦИОННОМ порядке (не по времени стрима): удар, кринж, ещё удар.
 - Не бери game_vo и голое чтение чата (speech=chat_read / game_vo).
 - Не бери приветствие и прощание.
@@ -187,13 +208,16 @@ HOOK_PROMPT = """Ты монтируешь холодное открытие х�
     {{
       "start_id": 12,
       "end_id": 12,
+      "part": "b",
+      "quote": "я дебил блин",
       "flavor": "funny"|"cringe"|"rage",
       "score": 0.9,
-      "hook": "короткая подпись",
+      "hook": "я дебил блин",
       "reason": "почему смешно или кринж"
     }}
   ]
 }}
+part — буква куска (a/b/c), если берёшь её. quote и hook — одна и та же короткая фраза.
 
 Реплики:
 {body}
@@ -265,7 +289,7 @@ Title хайлайта: {hl_title}
   "shorts": [
     {{
       "rank": 1,
-      "title": "что произойдёт в шортсе, ≤100 символов",
+      "title": "что произойдёт в шортсе, ≤100 символов. СТРОГО законченная, грамматически целая фраза, понятная сама по себе. Запрещён обрыв мысли: фраза не может заканчиваться союзом, предлогом или недоговорённым придаточным. Плохо: «Я НЕ ЗНАЛ ЧТО ОНА», «СО МНОЙ СЛЕДУЮЩИМ», «КОГДА ОН ЗАШЁЛ». Хорошо: «Я НЕ ЗНАЛ, ЧТО ОНА НАПИШЕТ», «СО МНОЙ СЛЕДУЮЩИМ ИГРОКОМ», «ЧТО ОН УВИДЕЛ В КОНЦЕ»",
       "cover_lines": ["2–5 слов", "ещё 2–5 слов"],
       "description": "2–4 предложения, в конце #Shorts",
       "cta": "интригующее предисловие или вопрос по содержанию ЭТОГО момента, 4–7 слов и до 36 символов: конкретная завязка, не универсальный кликбейт и не обрыв придаточного. Без панчлайна. Запрещены любые призывы зрителю («заходи», «приходи», «смотри», «переходи», «подпишись», «жми»), приглашение на стрим/канал, хайлайт и ссылки",
@@ -287,7 +311,8 @@ TOPIC_CUE_PROMPT = """Ты монтажёр хайлайта/шортса. Дл�
 Выбери непрерывный диапазон cue id, который относится к ЭТОЙ теме.
 
 Правила:
-- С краёв сними приветствия, прощания и чужую следующую тему.
+- С краёв сними приветствия, прощания и чужую следующую тему (вопрос из чата, новая тема в конце — не включай).
+- Край — строго граница предложения: last должен заканчиваться законченной фразой с точкой/вопросом/восклицанием, а не обрывом на полуслове; first должен начинаться с начала фразы, а не с её середины.
 - Середину не дырявь: first..last — сплошной кусок, без выкидывания серединных реплик.
 - Соседние куски (±1) нужны только как контекст края, не включай их в first/last, если они про другое.
 - Если вся тема в одном куске — first=last=этот id.
@@ -492,21 +517,36 @@ def find_hooks(
     banned = list(skip_topics or []) + list(avoid_topics or [])
     pool = _hook_pool(utterances, candidates or [], banned)
     if not pool:
-        return []
+        pool = [
+            u
+            for u in utterances
+            if (u.speech_kind or "original") not in {"game_vo", "chat_read"}
+            and len((u.text or "").strip()) >= 4
+        ][:48]
     data: dict[str, Any] = {}
     try:
-        data = _gemini_json(
-            HOOK_PROMPT.format(
-                body=_esc(_format_utterances(pool)),
-                skip_block=skip_prompt_block(skip_topics or [], avoid_topics or []),
-            ),
-            temperature=0.75,
-        )
+        if pool:
+            data = _gemini_json(
+                HOOK_PROMPT.format(
+                    body=_esc(_format_hook_utterances(pool)),
+                    skip_block=skip_prompt_block(skip_topics or [], avoid_topics or []),
+                ),
+                temperature=0.75,
+            )
     except Exception:
         data = {}
     hooks = _hooks_from_response(data, utterances)
     if not hooks:
         hooks = _fallback_hooks(pool)
+    if not hooks:
+        hooks = _fallback_hooks(
+            [
+                u
+                for u in utterances
+                if (u.speech_kind or "original") not in {"game_vo", "chat_read"}
+                and len((u.text or "").strip()) >= 4
+            ][:48]
+        )
     return _cap_hooks_total(hooks)
 
 
@@ -1107,7 +1147,7 @@ def _hook_pool(
         if (u.speech_kind or "original") in {"game_vo", "chat_read"}:
             continue
         dur = u.end - u.start
-        if dur < 0.6 or dur > 8.0:
+        if dur < 0.6:
             continue
         text = (u.text or "").strip()
         if len(text) < 4:
@@ -1115,22 +1155,27 @@ def _hook_pool(
         if utterance_hits_topic(u, skip_topics or []):
             continue
         score = 0.15
-        events = u.events or []
-        if "laughter" in events:
-            score += 0.35
-        if "scream" in events:
-            score += 0.3
         low = text.lower()
+        text_hit = any(k in low for k in _HOOK_KEYWORDS) or "сосал" in low
+        in_span = False
+        for a, b in spans:
+            if u.start >= a - 0.5 and u.end <= b + 0.5:
+                in_span = True
+                score += 0.25
+                break
         if any(k in low for k in _HOOK_KEYWORDS):
             score += 0.45
         if "сосал" in low:
             score += 0.5
-        for a, b in spans:
-            if u.start >= a - 0.5 and u.end <= b + 0.5:
-                score += 0.25
-                break
+        events = u.events or []
+        if (text_hit or in_span) and "laughter" in events:
+            score += 0.12
+        if (text_hit or in_span) and "scream" in events:
+            score += 0.1
         if dur <= 4.0:
             score += 0.1
+        elif dur > 8.0:
+            score -= 0.05
         scored.append((score, u))
     scored.sort(key=lambda x: (-x[0], x[1].start))
     picked: list[Utterance] = []
@@ -1152,7 +1197,7 @@ def _hooks_from_response(data: dict[str, Any], utterances: list[Utterance]) -> l
     if not isinstance(raw_list, list):
         return []
     out: list[HighlightClip] = []
-    seen: set[int] = set()
+    seen: set[tuple[int, str]] = set()
     for raw in raw_list:
         if not isinstance(raw, dict):
             continue
@@ -1162,6 +1207,9 @@ def _hooks_from_response(data: dict[str, Any], utterances: list[Utterance]) -> l
         flavor = str(raw.get("flavor") or "funny").lower()
         if flavor not in {"funny", "cringe", "rage"}:
             flavor = "funny"
+        quote = _hook_quote_from_raw(raw, utterances)
+        if quote:
+            clip.hook = quote[:80]
         clip.kind = "hook"
         clip.protected = True
         clip.flavor = flavor
@@ -1169,7 +1217,7 @@ def _hooks_from_response(data: dict[str, Any], utterances: list[Utterance]) -> l
             clip.reason = f"{flavor}: {clip.reason}"
         else:
             clip.reason = flavor
-        key = int(round(clip.start * 10))
+        key = (int(round(clip.start * 10)), (clip.hook or "").casefold()[:40])
         if key in seen:
             continue
         seen.add(key)
@@ -1177,13 +1225,45 @@ def _hooks_from_response(data: dict[str, Any], utterances: list[Utterance]) -> l
     return out
 
 
+def _hook_quote_from_raw(raw: dict[str, Any], utterances: list[Utterance]) -> str:
+    quote = str(raw.get("quote") or "").strip().strip("«»\"“”")
+    part = str(raw.get("part") or "").strip().lower()
+    start_id = raw.get("start_id")
+    brick = None
+    if isinstance(start_id, int):
+        brick = next((u for u in utterances if u.id == start_id), None)
+    phrases = split_hook_phrases(brick.text) if brick else []
+    part_quote = ""
+    if part and part[0].isalpha() and phrases:
+        idx = ord(part[0]) - ord("a")
+        if 0 <= idx < len(phrases):
+            part_quote = phrases[idx]
+    if brick and quote and locate_quote(brick.text or "", quote) is not None:
+        return quote
+    if part_quote:
+        return part_quote
+    if not quote:
+        quote = str(raw.get("hook") or "").strip()
+    if brick and quote and locate_quote(brick.text or "", quote) is None and phrases:
+        quote = max(
+            phrases,
+            key=lambda p: len(set(_hook_words_local(p)) & _hook_words_local(quote)),
+        )
+    return quote
+
+
+def _hook_words_local(text: str) -> set[str]:
+    return set(re.findall(r"[а-яёa-z0-9]+", (text or "").lower()))
+
+
 def _fallback_hooks(pool: list[Utterance]) -> list[HighlightClip]:
     ranked = sorted(pool, key=lambda u: _fallback_hook_score(u), reverse=True)
     out: list[HighlightClip] = []
     flavors = ("funny", "cringe", "rage", "funny", "cringe", "funny", "rage", "funny")
     for i, u in enumerate(ranked[:8]):
+        phrase = _best_fallback_phrase(u)
         flavor = flavors[i % len(flavors)]
-        low = (u.text or "").lower()
+        low = phrase.lower()
         if "сосал" in low or "обосрал" in low or "стыдно" in low:
             flavor = "cringe"
         elif any(w in low for w in ("монитор", "разобью", "нахуй", "пиздец")):
@@ -1194,29 +1274,39 @@ def _fallback_hooks(pool: list[Utterance]) -> list[HighlightClip]:
                 end=u.end,
                 kind="hook",
                 score=min(1.0, 0.55 + _fallback_hook_score(u) * 0.2),
-                hook=(u.text or "")[:60],
+                hook=phrase[:80],
                 reason=f"{flavor}: эвристика холодного открытия",
                 complete=True,
                 protected=True,
                 flavor=flavor,
-                edge_text={"start": (u.text or "")[:80], "end": (u.text or "")[-80:]},
+                edge_text={"start": phrase[:80], "end": phrase[-80:]},
             )
         )
     return out
 
 
-def _fallback_hook_score(u: Utterance) -> float:
-    score = 0.2
-    low = (u.text or "").lower()
+def _best_fallback_phrase(u: Utterance) -> str:
+    phrases = split_hook_phrases(u.text or "") or [(u.text or "").strip()]
+    return max(phrases, key=_phrase_hook_score)
+
+
+def _phrase_hook_score(text: str) -> float:
+    score = 0.1
+    low = (text or "").lower()
+    words = low.split()
+    if 2 <= len(words) <= 12:
+        score += 0.25
     if "сосал" in low:
         score += 1.0
     if any(k in low for k in _HOOK_KEYWORDS):
         score += 0.4
-    if u.events:
-        score += 0.3
-    dur = u.end - u.start
-    if 1.0 <= dur <= 4.0:
-        score += 0.2
+    return score
+
+
+def _fallback_hook_score(u: Utterance) -> float:
+    score = _phrase_hook_score(u.text or "")
+    if (u.events or []) and any(k in (u.text or "").lower() for k in _HOOK_KEYWORDS):
+        score += 0.15
     return score
 
 
@@ -1224,7 +1314,8 @@ def _cap_hooks_total(hooks: list[HighlightClip]) -> list[HighlightClip]:
     out: list[HighlightClip] = []
     total = 0.0
     for clip in hooks:
-        dur = clip.duration
+        # Long ASR bricks will be trimmed at snap; don't drop the rest of the cold open.
+        dur = min(clip.duration, HOOK_CLIP_MAX)
         if total >= HOOK_MAX_TOTAL:
             break
         if out and total + dur > HOOK_MAX_TOTAL:
@@ -1296,21 +1387,40 @@ def map_candidates(
     avoid_topics: list[str] | None = None,
 ) -> list[Candidate]:
     windows = _windows(utterances)
-    found: list[Candidate] = []
+    if not windows:
+        return []
     skip_block = skip_prompt_block(skip_topics or [], avoid_topics or [])
-    for i, window in enumerate(windows):
-        if on_progress:
-            on_progress(i + 1, len(windows))
+    workers = min(gemini_map_concurrency(), len(windows))
+    found: list[Candidate] = []
+    done = 0
+
+    def one(window: list[Utterance]) -> list[Candidate]:
+        check_cancelled()
         body = _format_utterances(window)
         data = _gemini_json(
             MAP_PROMPT.format(body=_esc(body), skip_block=skip_block),
             temperature=0.4,
         )
+        out: list[Candidate] = []
         for raw in data.get("candidates") or []:
             cand = _candidate_from_ids(raw, utterances)
             if cand:
-                found.append(cand)
-        time.sleep(6.5)
+                out.append(cand)
+        return out
+
+    with ThreadPoolExecutor(max_workers=workers) as pool:
+        futs = [pool.submit(one, window) for window in windows]
+        try:
+            for fut in as_completed(futs):
+                check_cancelled()
+                found.extend(fut.result())
+                done += 1
+                if on_progress:
+                    on_progress(done, len(windows))
+        except Exception:
+            for fut in futs:
+                fut.cancel()
+            raise
     return _merge_candidates(found)
 
 
@@ -1429,6 +1539,30 @@ def _windows(utterances: list[Utterance]) -> list[list[Utterance]]:
     return out
 
 
+def _format_hook_utterances(batch: list[Utterance]) -> str:
+    letters = "abcdefghijklmnopqrstuvwxyz"
+    lines: list[str] = []
+    for u in batch:
+        bonus = ""
+        if u.events:
+            bonus = f" бонус={','.join(u.events)} (не хук само по себе)"
+        lines.append(
+            f"[{u.id}] {format_ts_short(u.start)}-{format_ts_short(u.end)} "
+            f"speech={u.speech_kind or 'original'}{bonus}"
+        )
+        lines.append(f"  текст: {u.text}")
+        phrases = split_hook_phrases(u.text or "")
+        if phrases:
+            bits = " | ".join(
+                f"{letters[i]}) «{p}»" for i, p in enumerate(phrases[:12])
+            )
+            lines.append(f"  куски: {bits}")
+    text = "\n".join(lines)
+    if len(text) > 120_000:
+        text = text[:120_000]
+    return text
+
+
 def _format_utterances(batch: list[Utterance]) -> str:
     lines = []
     for u in batch:
@@ -1436,10 +1570,11 @@ def _format_utterances(batch: list[Utterance]) -> str:
         sp = u.speaker or "unknown"
         ev = ",".join(u.events) if u.events else "-"
         sk = u.speech_kind or "original"
+        extra = f" бонус={ev}" if ev != "-" else "бонус=-"
         lines.append(
             f"[{u.id}] role={role} speaker={sp} speech={sk} "
             f"{format_ts_short(u.start)}-{format_ts_short(u.end)} "
-            f"events={ev} | {u.text}"
+            f"{extra} | {u.text}"
         )
     text = "\n".join(lines)
     if len(text) > 120_000:
@@ -1568,16 +1703,78 @@ def _merge_candidates(cands: list[Candidate]) -> list[Candidate]:
     return out
 
 
-_logged_model = False
+_active_model: str | None = None
+_logged_model_lock = threading.Lock()
+_limit_notices: set[tuple[str, str]] = set()
+
+
+def _note_gemini_model(model: str) -> None:
+    global _active_model
+    with _logged_model_lock:
+        for key in [item for item in _limit_notices if item[0] == model]:
+            _limit_notices.discard(key)
+        if _active_model != model:
+            if _active_model:
+                print(f"Gemini: {model} (было {_active_model})")
+            else:
+                print(f"Gemini: {model}")
+            _active_model = model
+
+
+def _note_gemini_limit(
+    model: str, kind: str, fallback: str | None, why: str = ""
+) -> None:
+    key = (model, kind)
+    with _logged_model_lock:
+        if key in _limit_notices:
+            return
+        _limit_notices.add(key)
+        extra = f", беру {fallback}" if fallback else ""
+        detail = f" — {why}" if why else ""
+        print(f"Gemini {model}: лимит {kind.upper()}{extra}{detail}")
+
+
+def _note_gemini_wait(model: str, wait_s: float) -> None:
+    key = (model, "rpm-wait")
+    with _logged_model_lock:
+        if key in _limit_notices:
+            return
+        _limit_notices.add(key)
+        print(f"Gemini {model}: лимит RPM — жду {wait_s:.0f}с и пробую снова")
+
+
+def _err_snippet(exc: BaseException, limit: int = 140) -> str:
+    return " ".join(str(exc).split())[:limit]
+
+
+def _prefer_active(ready: list[str]) -> str:
+    """Stick to the working model while it is ready — hop only on real blocks."""
+    with _logged_model_lock:
+        if _active_model and _active_model in ready:
+            return _active_model
+    return ready[0]
 
 
 def _gemini_json(prompt: str, *, temperature: float) -> dict[str, Any]:
-    global _logged_model
     client = genai.Client(api_key=gemini_api_key())
+    models = gemini_models()
     last_err: Exception | None = None
-    for model in gemini_models():
+    deadline = time.monotonic() + 300.0
+    rpm_waits = 0
+    empty_fails = 0
+    while time.monotonic() < deadline:
+        check_cancelled()
+        ready = _GEMINI_LIMITS.ready(models)
+        if not ready:
+            wait = _GEMINI_LIMITS.wait_s(models)
+            if wait is None:
+                break
+            sleep_until(min(wait, 15.0))
+            continue
+        model = _prefer_active(ready)
         use_temp = True
-        for attempt in range(5):
+        switched = False
+        for attempt in range(3):
             try:
                 cfg_kwargs: dict[str, Any] = {"response_mime_type": "application/json"}
                 if use_temp:
@@ -1591,23 +1788,49 @@ def _gemini_json(prompt: str, *, temperature: float) -> dict[str, Any]:
                 data = parse_json_loose(text)
                 if not isinstance(data, dict):
                     raise ValueError("Gemini вернул не объект JSON")
-                if not _logged_model:
-                    print(f"Gemini: {model}")
-                    _logged_model = True
+                _note_gemini_model(model)
                 return data
             except Exception as exc:
                 last_err = exc
                 msg = str(exc).lower()
                 if use_temp and any(
-                    w in msg for w in ("temperature", "sampling", "thinking_level", "not supported")
+                    w in msg
+                    for w in ("temperature", "sampling", "thinking_level", "not supported")
                 ):
                     use_temp = False
                     continue
-                if "429" in msg or "resource exhausted" in msg or "quota" in msg:
-                    sleep_backoff(attempt, base=8.0)
-                    continue
+                quota = classify_quota(exc)
+                if quota:
+                    kind, wait_s = quota
+                    if kind != "rpd" and rpm_waits < 1:
+                        # Поминутный лимит: сначала ждём и пробуем ТУ ЖЕ модель,
+                        # а не перескакиваем сразу (bursts ≠ исчерпанная квота).
+                        rpm_waits += 1
+                        _note_gemini_wait(model, wait_s)
+                        sleep_until(min(max(wait_s, 5.0), 30.0))
+                        continue
+                    _GEMINI_LIMITS.block(model, kind, wait_s)
+                    _note_gemini_limit(
+                        model, kind, next_fallback(models, model), _err_snippet(exc)
+                    )
+                    switched = True
+                    break
                 if "not found" in msg or ("invalid" in msg and "model" in msg):
+                    _GEMINI_LIMITS.skip_missing(model)
+                    switched = True
+                    break
+                empty_fails += 1
+                if empty_fails >= 3:
+                    # Модель стабильно отдаёт пустое/битое — остужаем на 20с
+                    # и даём шанс следующей, вместо того чтобы умереть по таймауту.
+                    _GEMINI_LIMITS.block(model, "rpm", 20.0)
+                    with _logged_model_lock:
+                        print(f"Gemini {model}: пустой/битый ответ x3 — пробую другую")
+                    switched = True
                     break
                 sleep_backoff(attempt, base=3.0)
-        continue
+        if switched:
+            rpm_waits = 0
+            empty_fails = 0
+            continue
     raise RuntimeError(f"Gemini не ответил: {last_err}")

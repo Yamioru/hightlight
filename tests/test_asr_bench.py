@@ -128,3 +128,61 @@ class EngineErrorTests(unittest.TestCase):
         self.assertIn("PyTorch", msg)
         self.assertIn("cu128", msg)
         self.assertNotIn("stacktrace", msg.lower())
+
+
+class PannsCheckpointTests(unittest.TestCase):
+    def test_ready_file_skips_download(self) -> None:
+        import tempfile
+
+        import highlight.asr_local as asr
+
+        with tempfile.TemporaryDirectory() as tmp:
+            dest = Path(tmp) / "Cnn14_mAP=0.431.pth"
+            dest.write_bytes(b"x" * 1000)
+            with (
+                patch.object(asr, "_panns_checkpoint_path", return_value=dest),
+                patch.object(asr, "_PANNS_CKPT_MIN_BYTES", 500),
+                patch.object(asr, "_http_download") as download,
+            ):
+                got = asr._ensure_panns_checkpoint()
+        self.assertEqual(got, dest)
+        download.assert_not_called()
+
+    def test_tiny_file_is_replaced(self) -> None:
+        import tempfile
+
+        import highlight.asr_local as asr
+
+        with tempfile.TemporaryDirectory() as tmp:
+            dest = Path(tmp) / "Cnn14_mAP=0.431.pth"
+            dest.write_bytes(b"wget-stub")
+            with (
+                patch.object(asr, "_panns_checkpoint_path", return_value=dest),
+                patch.object(asr, "_PANNS_CKPT_MIN_BYTES", 500),
+                patch.object(
+                    asr,
+                    "_http_download",
+                    side_effect=lambda url, path, min_bytes, on_progress: path.write_bytes(
+                        b"y" * 600
+                    ),
+                ),
+            ):
+                asr._ensure_panns_checkpoint()
+            self.assertGreaterEqual(dest.stat().st_size, 500)
+
+
+class SileroWavTests(unittest.TestCase):
+    def test_soundfile_loader_mono(self) -> None:
+        import tempfile
+
+        import numpy as np
+        import soundfile as sf
+
+        import highlight.asr_local as asr
+
+        with tempfile.TemporaryDirectory() as tmp:
+            wav = Path(tmp) / "a.wav"
+            sf.write(str(wav), np.zeros(1600, dtype=np.float32), 16000)
+            tensor = asr._read_wav_for_silero(str(wav), sampling_rate=16000)
+        self.assertEqual(int(tensor.numel()), 1600)
+

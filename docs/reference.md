@@ -41,6 +41,8 @@ highlight ui [--port 8765] [-o output] [--no-browser]
 
 Смысл `--from-cache` / `--keep-plan`: [pipeline.md](pipeline.md).
 
+Ночной прогон: UI-джобы `run` / shorts / upload при временных и «подозрительных» ошибках (сеть, Gemini пустой ответ → «нет моментов») ждут и повторяют с кэшем (до 5 раз). Hard-fatal (cancel, нет файла, `invalid_grant`) — сразу стоп. Подробнее: [pipeline.md](pipeline.md#устойчивость-ночной-прогон).
+
 ## Переменные окружения
 
 Файл `.env` в корне (см. `.env.example`).
@@ -48,7 +50,8 @@ highlight ui [--port 8765] [-o output] [--no-browser]
 | Переменная | Зачем |
 | --- | --- |
 | `GEMINI_API_KEY` | Обязательно. Отбор клипов, переводы, игра, темы. |
-| `GEMINI_MODEL` | Первая модель в цепочке. Иначе `gemini-3.6-flash` → 3.5 → flash-latest → 3-preview → 2.5-flash. |
+| `GEMINI_MODEL` | Первая модель в цепочке. Иначе `gemini-3.7-flash` → 3.6 → 3.5 → 2.5. Минутный 429 — сначала ждём до 30 с и пробуем ту же модель, повторный 429 — следующая. |
+| `GEMINI_MAP_CONCURRENCY` | Сколько окон map слать сразу. По умолчанию 9 (бесплатный Flash ≈ 10 RPM). |
 | `GROQ_API_KEY` | Только `--asr groq`. |
 | `YT_COOKIES` / `YT_COOKIES_FROM_BROWSER` | Скачивание, если 403. |
 | `YT_PLAYER_CLIENTS` | По умолчанию `web_embedded,android`. `web_safari` HLS и `android_vr` часто 403. `mweb` не используем. |
@@ -144,6 +147,7 @@ output/
 | `YT_TAGS_MAX_CHARS` | 500 | лимит API |
 | `YT_TOPIC_TAGS_MAX_CHARS` | 100 | доп. темы |
 | `WINDOW_SEC` | 20 мин | Gemini map |
+| `GEMINI_MAP_CONCURRENCY` | 9 | параллельные окна map |
 
 Локали перевода (без `ru`): 15 штук — [youtube.md](youtube.md).
 
@@ -153,7 +157,7 @@ output/
 
 ## Модели и API
 
-- Gemini текст: цепочка Flash 3.x → 2.5. Локализация предпочитает быстрый flash, без thinking.
+- Gemini текст: цепочка 3.7 → 3.6 → 3.5 → 2.5. RPM у каждой модели свой: первый 429 — ждём (до 30 с) и повторяем ту же модель; повторный — блокируем её до конца минутного окна и берём следующую. Пока модель работает, на ней и остаёмся (без пинг-понга между приоритетами). RPD — модель мертва до конца дня, в лог пишется кусок ответа с доказательством. Пустой/битый ответ (не JSON) — 3 попытки с backoff, потом модель остывает на 20 с и пробуем следующую; общий дедлайн вызова 5 мин. Локализация предпочитает быстрый flash, без thinking.
 - Local: faster-whisper, diarize, PANNs, silero-vad, rembg, SDXL-Turbo, YuNet.
 - Groq: `whisper-large-v3-turbo`.
 - YouTube Data API v3: `videos.insert/update`, `thumbnails.set`, `playlistItems`, `channels.list`. Game title — нет.

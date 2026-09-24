@@ -27,6 +27,7 @@ from highlight.config import (
     parse_asr_engine,
     bind_asr_engine,
     write_json,
+    gemini_map_concurrency,
 )
 from highlight.chapters import (
     apply_real_chapters,
@@ -54,7 +55,6 @@ from highlight.srtutil import write_highlight_srt
 from highlight.speech_trim import (
     clamp_fades_to_speech,
     fragments_for_work,
-    paint_edge_fades,
     split_clips_on_local_speech,
     trim_highlight_clips,
 )
@@ -325,32 +325,10 @@ def run_pipeline(
                     f"потом --keep-plan -q {quality}."
                 )
             highlight = cached_plan
-            fragments = fragments_for_work(work, utterances)
-            n_keep = len(highlight.clips)
-            highlight.clips = paint_edge_fades(highlight.clips, fragments)
-            highlight.clips = split_clips_on_local_speech(
-                highlight.clips,
-                audio_wav if audio_wav.exists() else None,
-                fragments,
-                model_size=whisper_model,
-                device=device,
-                compute_type=ASR_COMPUTE_TYPE,
-                on_progress=lambda msg: console.print(f"  {msg}"),
+            _keep_plan_edges(highlight)
+            console.print(
+                "[dim]края ровно как в highlight.json — VAD, слова и проверку текста не гоняю[/]"
             )
-            highlight.clips = refine_clips_with_words(
-                highlight.clips,
-                utterances,
-                audio_wav if audio_wav.exists() else None,
-                model_size=whisper_model,
-                device=device,
-                compute_type=ASR_COMPUTE_TYPE,
-                on_progress=lambda msg: console.print(f"  {msg}"),
-            )
-            highlight.clips = clamp_fades_to_speech(highlight.clips)
-            if len(highlight.clips) != n_keep:
-                console.print(
-                    f"паузы без речи: {n_keep} → {len(highlight.clips)} клипов"
-                )
         else:
             reserved = sum(g.duration for g in greetings) + (
                 farewell.duration if farewell else 0.0
@@ -585,14 +563,17 @@ def run_pipeline(
             raise RuntimeError(f"После удаления повторов не осталось клипов в режиме {mode}.")
         fragments = fragments_for_work(work, utterances)
         n_script = len(highlight.clips)
-        highlight.clips = verify_highlight_clips(
-            highlight.clips,
-            audio_wav if audio_wav.exists() else None,
-            fragments,
-            utterances,
-            on_progress=lambda msg: console.print(f"  {msg}"),
-        )
-        dropped_script = n_script - len(highlight.clips)
+        if keep_plan:
+            dropped_script = 0
+        else:
+            highlight.clips = verify_highlight_clips(
+                highlight.clips,
+                audio_wav if audio_wav.exists() else None,
+                fragments,
+                utterances,
+                on_progress=lambda msg: console.print(f"  {msg}"),
+            )
+            dropped_script = n_script - len(highlight.clips)
         if dropped_script:
             console.print(f"[dim]клипов отброшено по тексту: {dropped_script}[/]")
         highlight.clips = enforce_non_hook_disjoint(highlight.clips, utterances)
@@ -776,6 +757,15 @@ def run_pipeline(
         )
 
 
+def _keep_plan_edges(highlight: HighlightMeta) -> None:
+    """Assemble the saved plan exactly: same start/end as the preview render.
+
+    No VAD/Whisper/verify and no re-padding — only fade clamp from the saved
+    edge_debug, which is idempotent for plans written by the current code.
+    """
+    highlight.clips = clamp_fades_to_speech(highlight.clips)
+
+
 def _load_utterances(
     url: str,
     meta: VideoMeta,
@@ -875,9 +865,10 @@ def _load_candidates(
         raw = json.loads(cached.read_text(encoding="utf-8"))
         return [Candidate(**row) for row in raw]
     console.rule("[bold]анализ (Gemini map)")
+    console.print(f"  параллельно до {gemini_map_concurrency()} окон")
 
     def on_progress(i: int, n: int) -> None:
-        console.print(f"  окно {i}/{n}")
+        console.print(f"  готово {i}/{n}")
 
     return map_candidates(
         utterances,
@@ -910,8 +901,10 @@ def _load_hooks(
             clip.kind = "hook"
             clip.protected = True
             hooks.append(clip)
-        console.print("hooks из кэша")
-        return hooks
+        if hooks:
+            console.print("hooks из кэша")
+            return hooks
+        console.print("hooks.json пустой — собираю заново")
     return find_hooks(
         utterances, candidates, skip_topics=skip_topics, avoid_topics=avoid_topics
     )

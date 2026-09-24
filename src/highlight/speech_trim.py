@@ -46,6 +46,45 @@ class Fragment:
     text: str
 
 
+_SENTENCE_SPLIT_MIN_SEC = 7.0
+_SENTENCE_RE = re.compile(r"(?<=[.!?…])\s+(?=[А-ЯA-ZЁ0-9«\"'(])")
+
+
+def split_long_fragments(
+    fragments: list[Fragment], *, min_sec: float = _SENTENCE_SPLIT_MIN_SEC
+) -> list[Fragment]:
+    """Split coarse ASR bricks (GigaAM ~20 s) into sentence-level pseudo-cues.
+
+    Timings are char-proportional interpolations — good enough for Gemini to
+    pick sentence-clean edges; exact word times need Whisper word-snap.
+    """
+    out: list[Fragment] = []
+    for frag in fragments:
+        text = (frag.text or "").strip()
+        dur = frag.end - frag.start
+        if dur < min_sec or not text:
+            out.append(frag)
+            continue
+        parts = [p.strip() for p in _SENTENCE_RE.split(text) if p.strip()]
+        if len(parts) < 2:
+            out.append(frag)
+            continue
+        total = sum(len(p) for p in parts)
+        cursor = frag.start
+        for part in parts:
+            share = dur * (len(part) / total)
+            out.append(Fragment(index=frag.index, start=cursor, end=cursor + share, text=part))
+            cursor += share
+    return [replace(f, index=i) for i, f in enumerate(out)]
+
+
+def _fragments_median_sec(fragments: list[Fragment]) -> float:
+    durs = sorted(f.end - f.start for f in fragments)
+    if not durs:
+        return 0.0
+    return durs[len(durs) // 2]
+
+
 def load_cues(work: Path) -> list[Cue]:
     for path in (
         work / "cues.json",
@@ -109,8 +148,8 @@ def fragments_from_utterances(utterances: list[Utterance]) -> list[Fragment]:
 def fragments_for_work(work: Path, utterances: list[Utterance]) -> list[Fragment]:
     cues = load_cues(work)
     if cues:
-        return fragments_from_cues(cues)
-    return fragments_from_utterances(utterances)
+        return split_long_fragments(fragments_from_cues(cues))
+    return split_long_fragments(fragments_from_utterances(utterances))
 
 
 def fragments_in_window(
@@ -738,7 +777,7 @@ def trim_short_plans(
             }
         )
     if on_progress:
-        on_progress("шортсы: уточняю края по Whisper-кускам…")
+        on_progress("шортсы: уточняю края по кускам речи…")
     spans = _topic_spans(windows, on_progress=on_progress)
     out: list[ShortPlan] = []
     for plan, local, span in zip(plans, local_lists, spans):
@@ -756,12 +795,22 @@ def refine_short_plans(
     *,
     on_progress: ProgressCb = None,
 ) -> list[ShortPlan]:
-    pending_idx = [
-        i
-        for i, plan in enumerate(plans)
-        if plan.story is not None
-        and not (plan.story.edge_debug or {}).get("topic_trim")
-    ]
+    pending_idx = []
+    for i, plan in enumerate(plans):
+        story = plan.story
+        if story is None:
+            continue
+        debug = story.edge_debug or {}
+        if not debug.get("topic_trim"):
+            pending_idx.append(i)
+            continue
+        # Перетрим, если с прошлого раза куски стали заметно мельче
+        # (например, 20-секундные кирпичи GigaAM → предложения).
+        old_med = float(debug.get("topic_trim_cue_med") or 0.0)
+        local = fragments_in_window(fragments, story.start, story.end)
+        new_med = _fragments_median_sec(local)
+        if new_med and (not old_med or old_med - new_med > 1.5):
+            pending_idx.append(i)
     if pending_idx:
         pending = [plans[i] for i in pending_idx]
         trimmed = trim_short_plans(pending, fragments, on_progress=on_progress)
@@ -827,6 +876,8 @@ def _apply_topic_to_clip(
         )
     debug = dict(clip.edge_debug or {})
     debug["topic_trim"] = True
+    debug["topic_trim_cue_med"] = round(_fragments_median_sec(local), 2)
+    debug["topic_trim_span"] = [round(start, 3), round(end, 3)]
     debug["fade_in"] = fade_in
     debug["fade_out"] = fade_out
     debug["speech_start"] = speech_start

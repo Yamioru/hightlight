@@ -71,7 +71,7 @@ URL → extract_meta + complete_stream_meta (category, game)
 `output/<video_id>/`: ASR-чанки, `meta.json`, `utterances.json`, `cues.json`, `bookends.json`, `hooks.json`, `candidates.json`, `source.mp4` (превью ≤360p), `highlight/`, `youtube_tags.txt`. Полного `source.1080p.mp4` нет.
 
 `--from-cache` бережёт ASR/candidates/hooks; пересчитывает snap + VAD + speech_trim.  
-`--keep-plan` оставляет таймкоды из `highlight.json` и только пересобирает видео (плюс local Whisper split, clamp фейдов и проверка `script`).
+`--keep-plan` собирает видео ровно по таймкодам из `highlight.json` (1-в-1 как 240p-превью) — без Whisper/VAD/проверки скрипта и без пересчёта краёв.
 
 ## Ограничения
 

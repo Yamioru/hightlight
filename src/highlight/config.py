@@ -155,14 +155,18 @@ GROQ_MAX_FILE_MB = 24
 GROQ_CHUNK_SEC = 10 * 60
 GROQ_CHUNK_OVERLAP = 2.0
 
-# Сначала свежие Flash (3.x), потом алиас и 2.5. Можно переопределить GEMINI_MODEL в .env.
+# Сначала свежие Flash (3.x). Лимиты RPM/RPD у каждой модели свои.
+# flash-latest в конце: часто алиас на ту же 3.7 и делит с ней квоту.
 GEMINI_MODELS_DEFAULT = (
+    "gemini-3.7-flash",
     "gemini-3.6-flash",
     "gemini-3.5-flash",
-    "gemini-flash-latest",
     "gemini-3-flash-preview",
     "gemini-2.5-flash",
+    "gemini-flash-latest",
 )
+# Бесплатный Flash обычно ~10 RPM. Держим 9, чтобы не упираться в 429.
+GEMINI_MAP_CONCURRENCY = 9
 GROQ_WHISPER_MODEL = "whisper-large-v3-turbo"
 
 # Local GPU ASR
@@ -292,6 +296,16 @@ def gemini_models() -> tuple[str, ...]:
         rest = tuple(m for m in GEMINI_MODELS_DEFAULT if m != preferred)
         return (preferred, *rest)
     return GEMINI_MODELS_DEFAULT
+
+
+def gemini_map_concurrency() -> int:
+    raw = (os.getenv("GEMINI_MAP_CONCURRENCY") or "").strip()
+    if raw:
+        try:
+            return max(1, min(20, int(raw)))
+        except ValueError:
+            pass
+    return GEMINI_MAP_CONCURRENCY
 
 
 def groq_api_key() -> str:
@@ -443,6 +457,7 @@ def _nvenc_encodes(ffmpeg: str) -> bool:
             timeout=25,
             encoding="utf-8",
             errors="replace",
+            **_no_window_kwargs(),
         )
     except (OSError, subprocess.TimeoutExpired):
         return False
@@ -540,48 +555,91 @@ def find_intro_sound(explicit: Path | None = None) -> Path | None:
     return None
 
 
+def _no_window_kwargs() -> dict:
+    """Hide child console windows when this process has no console itself.
+
+    After an in-UI restart the server is DETACHED (no console); every
+    ffmpeg/ffprobe child would otherwise pop its own console window.
+    With a real console (CLI) output keeps flowing there untouched.
+    """
+    if os.name != "nt":
+        return {}
+    try:
+        import ctypes
+
+        if ctypes.windll.kernel32.GetConsoleWindow():  # type: ignore[attr-defined]
+            return {}
+    except Exception:
+        pass
+    startupinfo = subprocess.STARTUPINFO()
+    startupinfo.dwFlags |= subprocess.STARTF_USESHOWWINDOW
+    startupinfo.wShowWindow = 0  # SW_HIDE
+    return {
+        "startupinfo": startupinfo,
+        "creationflags": getattr(subprocess, "CREATE_NO_WINDOW", 0),
+    }
+
+
 def run_cmd(
     args: list[str],
     *,
     check: bool = True,
     capture: bool = False,
     cwd: Path | None = None,
+    retries: int | None = None,
 ) -> subprocess.CompletedProcess[str]:
     argv = list(args)
     name = Path(argv[0]).name.lower() if argv else ""
     if "ffmpeg" in name and "ffprobe" not in name and "-hide_banner" not in argv:
         argv = [argv[0], "-hide_banner", *argv[1:]]
-    check_cancelled()
-    proc = subprocess.Popen(
-        argv,
-        stdout=subprocess.PIPE if capture else None,
-        stderr=subprocess.PIPE if capture else None,
-        text=True,
-        cwd=cwd,
-        encoding="utf-8",
-        errors="replace",
-    )
-    stdout = ""
-    stderr = ""
-    while True:
-        try:
-            stdout, stderr = proc.communicate(timeout=0.25)
-            break
-        except subprocess.TimeoutExpired:
-            if cancellation_requested():
-                proc.terminate()
-                try:
-                    proc.wait(timeout=3.0)
-                except subprocess.TimeoutExpired:
-                    proc.kill()
-                    proc.wait()
-                raise OperationCancelled("Остановлено пользователем")
-    completed = subprocess.CompletedProcess(argv, proc.returncode, stdout, stderr)
-    if check and proc.returncode:
-        raise subprocess.CalledProcessError(
-            proc.returncode, argv, output=stdout, stderr=stderr
+    if retries is None:
+        # Overnight encode flakes (NVENC driver hiccups) — soft retry only for ffmpeg.
+        retries = 2 if ("ffmpeg" in name and "ffprobe" not in name) else 0
+
+    def _once() -> subprocess.CompletedProcess[str]:
+        check_cancelled()
+        proc = subprocess.Popen(
+            argv,
+            stdout=subprocess.PIPE if capture else None,
+            stderr=subprocess.PIPE if capture else None,
+            text=True,
+            cwd=cwd,
+            encoding="utf-8",
+            errors="replace",
+            **_no_window_kwargs(),
         )
-    return completed
+        stdout = ""
+        stderr = ""
+        while True:
+            try:
+                stdout, stderr = proc.communicate(timeout=0.25)
+                break
+            except subprocess.TimeoutExpired:
+                if cancellation_requested():
+                    proc.terminate()
+                    try:
+                        proc.wait(timeout=3.0)
+                    except subprocess.TimeoutExpired:
+                        proc.kill()
+                        proc.wait()
+                    raise OperationCancelled("Остановлено пользователем")
+        completed = subprocess.CompletedProcess(argv, proc.returncode, stdout, stderr)
+        if check and proc.returncode:
+            raise subprocess.CalledProcessError(
+                proc.returncode, argv, output=stdout, stderr=stderr
+            )
+        return completed
+
+    if retries <= 0:
+        return _once()
+    from highlight.retry import retry_call
+
+    return retry_call(
+        _once,
+        attempts=max(1, int(retries) + 1),
+        base=2.0,
+        label=Path(argv[0]).name if argv else "cmd",
+    )
 
 
 def canvas_size(height: int) -> tuple[int, int]:

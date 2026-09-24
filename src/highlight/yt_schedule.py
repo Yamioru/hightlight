@@ -132,19 +132,26 @@ def plan_publish_slots(
     stream_id: str = "",
     base_date: date | None = None,
     now: datetime | None = None,
+    ranks: list[int] | None = None,
 ) -> dict[str, Any]:
-    n = max(0, min(4, int(n_shorts)))
+    # ranks: фактические номера из shorts.json (могут быть не 1..N, а напр. 2,3,7 —
+    # ручная сборка сохраняет номер кандидата из TOP-10).
+    if ranks:
+        rank_list = [int(r) for r in ranks][:4]
+    else:
+        rank_list = list(range(1, max(0, min(4, int(n_shorts))) + 1))
+    n = len(rank_list)
     reused = False
     if base_date is None:
         base_date, reused = next_highlight_date(stream_id=stream_id, now=now)
     hl_at = combine_msk(base_date, HIGHLIGHT_TIME)
     shorts: list[dict[str, Any]] = []
-    for i in range(n):
+    for i, rank in enumerate(rank_list):
         day_off, clock = SHORT_SLOTS[i]
         at = combine_msk(base_date + timedelta(days=day_off), clock)
         shorts.append(
             {
-                "rank": i + 1,
+                "rank": rank,
                 "at": at.isoformat(),
                 "at_utc": to_rfc3339_utc(at),
                 "label": format_msk_label(at),

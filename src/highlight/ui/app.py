@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import logging
 import mimetypes
 import os
 import subprocess
@@ -85,6 +86,11 @@ class ShortDraftBody(BaseModel):
     video_encoder: Literal["gpu", "cpu", "auto"] = "gpu"
     asr_engine: Literal["whisper", "gigaam"] = "whisper"
     skip_done: bool = True
+
+
+class ShortTextBody(BaseModel):
+    title: str | None = None
+    cta: str | None = None
 
 
 class ShortlistBody(BaseModel):
@@ -314,7 +320,11 @@ def create_app(output: Path | None = None) -> FastAPI:
         from highlight.yt_schedule import plan_publish_slots
 
         shorts = list(payload.get("shorts") or [])
-        slots = plan_publish_slots(len(shorts), stream_id=stream_id)
+        slots = plan_publish_slots(
+            len(shorts),
+            stream_id=stream_id,
+            ranks=[int(r.get("rank") or 0) for r in shorts],
+        )
         for row, slot in zip(shorts, slots["shorts"]):
             row["at"] = slot["at"]
             row["at_utc"] = slot["at_utc"]
@@ -455,6 +465,24 @@ def create_app(output: Path | None = None) -> FastAPI:
         except Exception as exc:
             raise HTTPException(400, str(exc)) from exc
         return {"ok": True, "rank": rank, "norm": plan.game_crop_norm}
+
+    @app.post("/api/projects/{stream_id}/short-candidates/{rank}/text")
+    def api_short_text_save(
+        stream_id: str, rank: int, body: ShortTextBody
+    ) -> dict[str, Any]:
+        _project(stream_id)
+        from highlight.shorts import save_short_candidate_text
+
+        try:
+            plan = save_short_candidate_text(
+                highlight_dir(_root(), stream_id),
+                rank,
+                title=body.title,
+                cta=body.cta,
+            )
+        except Exception as exc:
+            raise HTTPException(400, str(exc)) from exc
+        return {"ok": True, "rank": plan.rank, "title": plan.title, "cta": plan.cta}
 
     @app.get("/api/jobs")
     def api_jobs() -> dict[str, Any]:
@@ -847,6 +875,18 @@ def _sse(payload: dict[str, Any]) -> str:
     return f"data: {json.dumps(payload, ensure_ascii=False)}\n\n"
 
 
+class _AsyncioSendNoiseFilter(logging.Filter):
+    """Drop asyncio's 'socket.send() raised exception.' spam.
+
+    The browser aborts video range downloads (preload="metadata" on every
+    preview card) and the SSE log stream on tab reload; asyncio then logs one
+    line per failed write. Harmless on localhost, pure noise in the console.
+    """
+
+    def filter(self, record: logging.LogRecord) -> bool:
+        return "socket.send() raised exception" not in record.getMessage()
+
+
 def serve_ui(
     *,
     output: Path = Path("output"),
@@ -855,6 +895,7 @@ def serve_ui(
 ) -> None:
     import uvicorn
 
+    logging.getLogger("asyncio").addFilter(_AsyncioSendNoiseFilter())
     root = output_root(output)
     root.mkdir(parents=True, exist_ok=True)
     app = create_app(root)

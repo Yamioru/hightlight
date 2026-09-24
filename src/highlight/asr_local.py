@@ -3,6 +3,7 @@ from __future__ import annotations
 import json
 import os
 import time
+from contextlib import contextmanager
 from pathlib import Path
 from typing import Any, Callable
 
@@ -348,6 +349,120 @@ def _cues_from_whisper_payload(payload: dict, offset: float) -> list[Cue]:
     return cues
 
 
+_PANNS_CKPT_NAME = "Cnn14_mAP=0.431.pth"
+_PANNS_CKPT_URL = (
+    "https://zenodo.org/record/3987831/files/Cnn14_mAP%3D0.431.pth?download=1"
+)
+_PANNS_CKPT_MIN_BYTES = 300_000_000
+
+
+def _read_wav_for_silero(path: str, sampling_rate: int = 16000):
+    """Load wav for Silero VAD without torchcodec (torchaudio 2.9+)."""
+    import numpy as np
+    import soundfile as sf
+    import torch
+
+    audio, sr = sf.read(path, dtype="float32")
+    if getattr(audio, "ndim", 1) > 1:
+        audio = audio.mean(axis=1)
+    wav = torch.from_numpy(np.ascontiguousarray(audio, dtype=np.float32))
+    if int(sr) != int(sampling_rate) and wav.numel() > 1:
+        import torchaudio
+
+        wav = torchaudio.transforms.Resample(int(sr), int(sampling_rate))(
+            wav.unsqueeze(0)
+        ).squeeze(0)
+    return wav.squeeze(0)
+
+
+@contextmanager
+def _silero_soundfile_audio():
+    try:
+        import silero_vad
+        import silero_vad.utils_vad as vad_utils
+    except ImportError:
+        yield
+        return
+    orig_pkg = getattr(silero_vad, "read_audio", None)
+    orig_mod = getattr(vad_utils, "read_audio", None)
+    silero_vad.read_audio = _read_wav_for_silero
+    vad_utils.read_audio = _read_wav_for_silero
+    try:
+        yield
+    finally:
+        if orig_pkg is not None:
+            silero_vad.read_audio = orig_pkg
+        if orig_mod is not None:
+            vad_utils.read_audio = orig_mod
+
+
+def _http_download(url: str, dest: Path, *, min_bytes: int, on_progress: ProgressCb) -> None:
+    import httpx
+
+    dest.parent.mkdir(parents=True, exist_ok=True)
+    part = dest.with_suffix(dest.suffix + ".part")
+    if part.exists():
+        try:
+            part.unlink()
+        except OSError:
+            pass
+    with httpx.Client(follow_redirects=True, timeout=120.0) as client:
+        with client.stream("GET", url) as resp:
+            resp.raise_for_status()
+            total = int(resp.headers.get("Content-Length") or 0)
+            n = 0
+            last = -1
+            with part.open("wb") as out:
+                for chunk in resp.iter_bytes(1024 * 256):
+                    if not chunk:
+                        continue
+                    out.write(chunk)
+                    n += len(chunk)
+                    if on_progress and total > 0:
+                        pct = int(n * 100 / total)
+                        if pct >= last + 10:
+                            last = pct
+                            on_progress(
+                                f"качаю {dest.name} {n / 1e6:.0f}/{total / 1e6:.0f} МБ"
+                            )
+    size = part.stat().st_size if part.is_file() else 0
+    if size < min_bytes:
+        try:
+            part.unlink(missing_ok=True)
+        except OSError:
+            pass
+        raise RuntimeError(f"скачался битый {dest.name} ({size} байт)")
+    part.replace(dest)
+
+
+def _panns_data_dir() -> Path:
+    return Path.home() / "panns_data"
+
+
+def _panns_checkpoint_path() -> Path:
+    return _panns_data_dir() / _PANNS_CKPT_NAME
+
+
+def _ensure_panns_checkpoint(*, on_progress: ProgressCb = None) -> Path:
+    dest = _panns_checkpoint_path()
+    if dest.is_file() and dest.stat().st_size >= _PANNS_CKPT_MIN_BYTES:
+        return dest
+    if dest.exists():
+        try:
+            dest.unlink()
+        except OSError:
+            pass
+    if on_progress:
+        on_progress("нет весов PANNs — качаю Cnn14 (~327 МБ, один раз)")
+    _http_download(
+        _PANNS_CKPT_URL,
+        dest,
+        min_bytes=_PANNS_CKPT_MIN_BYTES,
+        on_progress=on_progress,
+    )
+    return dest
+
+
 def _diarize_segments(
     wav_path: Path,
     cache_path: Path,
@@ -366,10 +481,12 @@ def _diarize_segments(
             on_progress("пакет diarize не установлен — без спикеров")
         return []
     try:
-        result = diarize(str(wav_path))
+        with _silero_soundfile_audio():
+            result = diarize(str(wav_path))
     except Exception as exc:
+        msg = " ".join(str(exc).split())
         if on_progress:
-            on_progress(f"диаризация не удалась ({exc}) — без спикеров")
+            on_progress(f"диаризация не удалась ({msg}) — без спикеров")
         return []
     segments: list[tuple[float, float, str]] = []
     items = result
@@ -436,6 +553,7 @@ def _panns_events(
         on_progress("детекция смеха/ора (PANNs)…")
     try:
         _ensure_panns_labels()
+        ckpt = _ensure_panns_checkpoint(on_progress=on_progress)
         import soundfile as sf
         from panns_inference import AudioTagging, labels as panns_labels
     except Exception as exc:
@@ -444,10 +562,13 @@ def _panns_events(
         return []
 
     try:
-        at = AudioTagging(checkpoint_path=None, device=("cuda" if device.startswith("cuda") else "cpu"))
+        at = AudioTagging(
+            checkpoint_path=str(ckpt),
+            device=("cuda" if device.startswith("cuda") else "cpu"),
+        )
     except Exception:
         try:
-            at = AudioTagging(checkpoint_path=None, device="cpu")
+            at = AudioTagging(checkpoint_path=str(ckpt), device="cpu")
         except Exception as exc:
             if on_progress:
                 on_progress(f"PANNs не запустился ({exc})")

@@ -23,6 +23,7 @@ from highlight.config import (
     SNAP_HEAD_FRAMES,
     SNAP_HEAD_SCALE,
     SNAP_TAIL_SEC,
+    _no_window_kwargs,
     canvas_size,
     ffmpeg_encoder_notice,
     ffmpeg_vencode,
@@ -1079,6 +1080,7 @@ def mux_intro_ahead(intro: Path, body: Path, dest: Path) -> Path:
                 stdout=fh,
                 stderr=subprocess.STDOUT,
                 check=False,
+                **_no_window_kwargs(),
             )
         return proc.returncode
 

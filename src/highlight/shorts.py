@@ -34,6 +34,7 @@ from highlight.config import (
     ffmpeg_encoder_notice,
     ffmpeg_vencode,
     format_ts_short,
+    gemini_map_concurrency,
     load_highlight_youtube_id,
     save_highlight_youtube_id,
     write_json,
@@ -175,7 +176,9 @@ def load_shorts_index(highlight_dir: Path) -> list[dict[str, Any]]:
     return out
 
 
-def write_shorts_index(highlight_dir: Path, plans: list[ShortPlan]) -> Path:
+def write_shorts_index(
+    highlight_dir: Path, plans: list[ShortPlan], *, merge: bool = False
+) -> Path:
     rows = [
         {
             "rank": p.rank,
@@ -185,6 +188,12 @@ def write_shorts_index(highlight_dir: Path, plans: list[ShortPlan]) -> Path:
         }
         for p in plans
     ]
+    if merge:
+        # Manual picks rebuild only some ranks; keep rows for the other finals.
+        by_rank = {int(r["rank"]): r for r in load_shorts_index(highlight_dir)}
+        for row in rows:
+            by_rank[int(row["rank"])] = row
+        rows = [by_rank[k] for k in sorted(by_rank)]
     path = highlight_dir / "shorts.json"
     write_json(path, {"shorts": rows})
     return path
@@ -214,18 +223,28 @@ def _same_story_blueprint(short_dir: Path, plan: ShortPlan) -> bool:
 
 
 def plan_from_locked_draft(highlight_dir: Path, candidate: ShortPlan) -> ShortPlan:
-    """Reuse the 240p draft cut; only overlay the user's 1080p crop."""
+    """Reuse the 240p draft cut; overlay the user's text edits and 1080p crop."""
     dest = short_draft_dir_for_rank(highlight_dir, candidate.rank)
     plan = load_short_plan_file(dest / "short.json")
     if plan is None or plan.story is None:
         raise RuntimeError(
             f"Нет чертежа черновика #{candidate.rank} — сначала соберите черновики."
         )
-    if candidate.title and plan.title and candidate.title != plan.title:
-        raise RuntimeError(
-            f"Черновик #{candidate.rank} от другого момента («{plan.title}»). "
-            "Соберите черновики заново."
+    # Сборка черновика может расширять края за пределы окна кандидата
+    # (topic-core, паддинги), поэтому «тот же момент» = большое пересечение,
+    # а не точное совпадение или вложенность таймкодов.
+    if candidate.story is not None and plan.story is not None:
+        inter = min(plan.story.end, candidate.story.end) - max(
+            plan.story.start, candidate.story.start
         )
+        shorter = min(plan.story.duration, candidate.story.duration)
+        if shorter <= 0 or inter < 0.4 * shorter:
+            raise RuntimeError(
+                f"Черновик #{candidate.rank} от другого момента. Соберите черновики заново."
+            )
+    # Текст могли править вручную после сборки черновика — берём свежий.
+    plan.title = candidate.title or plan.title
+    plan.cta = candidate.cta or plan.cta
     if candidate.game_crop_norm:
         plan.game_crop_norm = list(candidate.game_crop_norm)
     plan.include_hooks = candidate.include_hooks
@@ -271,6 +290,72 @@ def save_short_candidate_crop(
     write_json(
         highlight_dir / SHORT_CANDIDATES_FILE,
         {"candidates": [item.to_dict() for item in plans]},
+    )
+    return plan
+
+
+def _sync_short_text(short_dir: Path, *, title: str, cta: str) -> None:
+    """Rewrite title/cta in an already built draft/final, keeping description."""
+    plan_path = short_dir / "short.json"
+    if plan_path.is_file():
+        plan = load_short_plan_file(plan_path)
+        if plan is not None:
+            plan.title = title
+            plan.cta = cta
+            write_json(plan_path, plan.to_dict())
+            (short_dir / "title.txt").write_text(
+                format_title_file(plan.title, [], plan.description or SHORT_HASHTAGS),
+                encoding="utf-8",
+            )
+            return
+    title_path = short_dir / "title.txt"
+    if title_path.is_file():
+        from highlight.yt_localize import parse_title_file
+
+        _old_title, description = parse_title_file(title_path)
+        title_path.write_text(
+            format_title_file(title, [], description),
+            encoding="utf-8",
+        )
+
+
+def save_short_candidate_text(
+    highlight_dir: Path,
+    rank: int,
+    *,
+    title: str | None = None,
+    cta: str | None = None,
+) -> ShortPlan:
+    """Manual edit of the TOP-10 static text.
+
+    Drafts are deliberately NOT synced: _short_output_ready compares the
+    candidate's title/cta with the draft's short.json, so an edit makes the
+    old draft stale and the next draft build re-renders it with the new text.
+    The built final (if any) is synced so title.txt stays right for upload;
+    plan_from_locked_draft overlays the fresh text onto the draft cut anyway.
+    """
+    plans = load_short_candidates(highlight_dir)
+    plan = next((p for p in plans if p.rank == int(rank)), None)
+    if plan is None:
+        raise RuntimeError(f"Нет кандидата шортса #{rank}.")
+    if title is not None:
+        clean = " ".join(str(title).split())
+        if not clean or len(clean) > 100:
+            raise RuntimeError("Название: 1–100 символов.")
+        plan.title = clean
+    if cta is not None:
+        clean = " ".join(str(cta).split())
+        if not clean or len(clean) > 40:
+            raise RuntimeError(
+                "Строка-завязка: 1–40 символов, иначе не влезет на полоску."
+            )
+        plan.cta = clean
+    write_json(
+        highlight_dir / SHORT_CANDIDATES_FILE,
+        {"candidates": [item.to_dict() for item in plans]},
+    )
+    _sync_short_text(
+        short_dir_for_rank(highlight_dir, plan.rank), title=plan.title, cta=plan.cta
     )
     return plan
 
@@ -461,11 +546,14 @@ def generate_stream_short_candidates(
             candidates = []
     if not candidates:
         if on_progress:
-            on_progress("Gemini анализирует весь стрим по окнам…")
+            on_progress(
+                f"Gemini анализирует весь стрим по окнам "
+                f"(параллельно до {gemini_map_concurrency()})…"
+            )
         candidates = map_candidates(
             utterances,
             on_progress=(
-                (lambda current, total: on_progress(f"окно {current}/{total}"))
+                (lambda current, total: on_progress(f"готово {current}/{total}"))
                 if on_progress
                 else None
             ),
@@ -681,9 +769,9 @@ def build_shorts(
         wanted = {max(1, int(rank)) for rank in selected_ranks}
         candidates = [p for p in load_short_candidates(highlight_dir) if p.rank in wanted]
         plans = []
-        for output_rank, candidate in enumerate(candidates, 1):
+        for candidate in candidates:
             plan = plan_from_locked_draft(highlight_dir, candidate)
-            plan.rank = output_rank
+            plan.rank = int(candidate.rank)
             plan.video_id = video_id
             plan.stream_url = stream_url
             plans.append(plan)
@@ -691,7 +779,7 @@ def build_shorts(
                 span = _clip_span(plan.story)
                 extra = f" {span}" if span else ""
                 on_progress(
-                    f"1080p #{output_rank}: нарезка как черновик #{candidate.rank}{extra}"
+                    f"1080p #{plan.rank}: нарезка как черновик{extra}"
                 )
         if not plans:
             raise RuntimeError("Отметьте хотя бы один момент из TOP-10.")
@@ -722,7 +810,7 @@ def build_shorts(
         plans = _trim_plans_with_cues(
             plans, work, utterances, on_progress=on_progress
         )
-    write_shorts_index(highlight_dir, plans)
+    write_shorts_index(highlight_dir, plans, merge=keep_cuts)
     yt_id = resolve_highlight_yt_id(highlight_dir, highlight_yt_id)
     if yt_id and on_progress:
         on_progress(f"ссылка на хайлайт: https://youtu.be/{yt_id}")
@@ -738,7 +826,7 @@ def build_shorts(
             pass
     keep_ranks = {p.rank for p in plans}
     extras = highlight_dir / "shorts"
-    if extras.is_dir() and fresh:
+    if extras.is_dir() and fresh and not keep_cuts:
         for child in extras.iterdir():
             if child.is_dir() and child.name.isdigit() and int(child.name) not in keep_ranks:
                 shutil.rmtree(child, ignore_errors=True)
@@ -827,8 +915,9 @@ def build_short_drafts(
     stream_url = url or f"https://www.youtube.com/watch?v={video_id}"
     yt_id = resolve_highlight_yt_id(highlight_dir, None)
     if on_progress:
+        redo = "" if skip_done else ", все заново"
         on_progress(
-            f"черновики TOP-{len(candidates)}: {quality}p, авто вебка и низ, без субтитров"
+            f"черновики TOP-{len(candidates)}: {quality}p, авто вебка и низ, без субтитров{redo}"
         )
     wav = work / "cache" / "audio.wav"
     try:
@@ -1478,13 +1567,30 @@ def _short_output_ready(dest: Path, plan: ShortPlan | None = None) -> bool:
         return False
     if str(raw.get("title") or "") != (plan.title or ""):
         return False
+    # Сравниваем с тем, что сборка реально впечатает из текущих полей
+    # кандидата (cta может нормализоваться через cover_lines/title).
+    if str(raw.get("cta") or "") != _resolve_hook_text(plan):
+        return False
     story = raw.get("story") if isinstance(raw.get("story"), dict) else {}
     debug = story.get("edge_debug") if isinstance(story, dict) else None
-    return bool(
+    if not (
         isinstance(debug, dict)
         and debug.get("silence_split")
         and debug.get("script_verify")
-    )
+    ):
+        return False
+    # Черновик устарел, если кандидата перетримали после его сборки. Сборка
+    # наследует topic_trim_span из кандидата и дальше его не меняет, даже
+    # когда рендер расширяет края story (topic-core, паддинги).
+    span = debug.get("topic_trim_span")
+    if span and plan.story is not None:
+        try:
+            s0, e0 = float(span[0]), float(span[1])
+        except (TypeError, ValueError, IndexError):
+            return False
+        if abs(s0 - plan.story.start) > 0.75 or abs(e0 - plan.story.end) > 0.75:
+            return False
+    return True
 
 
 def _win_file_busy(exc: OSError) -> bool:

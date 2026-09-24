@@ -18,7 +18,7 @@
 
 По умолчанию `--asr local`: аудио → `cache/audio.wav` → faster-whisper `large-v3` на CUDA чанками по 10 мин с overlap 2 с. Диаризация + PANNs (смех, крик, аплодисменты) → `events[]`.
 
-Кэш: `output/<id>/asr/` (чанки), `utterances.json`, при local ещё `utterances_local.json`. Есть ещё `cues.json` — более мелкие куски Whisper, нужны для cue-trim.
+Кэш: `output/<id>/asr/` (чанки), `utterances.json`, при local ещё `utterances_local.json`. Есть ещё `cues.json` — более мелкие куски Whisper, нужны для cue-trim. Если cues крупные (кирпичи GigaAM ~20 с), `split_long_fragments` режет их на псевдо-куски по предложениям с интерполяцией таймкодов по длине текста — cue-trim тогда работает на границах предложений.
 
 Fallback:
 
@@ -57,13 +57,13 @@ Gemini `find_bookends` смотрит первые ~20 мин и последн�
 
 ## 5. Кандидаты (Gemini map)
 
-Стрим режется на окна **20 мин** с overlap **60 с**. На каждое окно — JSON кандидатов: истории и вспышки. Merge в `candidates.json`.
+Стрим режется на окна **20 мин** с overlap **60 с**. Окна независимы: map шлёт их пачками (`GEMINI_MAP_CONCURRENCY`, по умолчанию 9, под бесплатный ~10 RPM). На каждое окно — JSON кандидатов: истории и вспышки. Merge в `candidates.json`.
 
 `--from-cache` переиспользует файл.
 
 ## 6. Холодное открытие (hooks)
 
-Отдельный Gemini (`HOOK_PROMPT`): 12–18 с вырванных фраз стримера (funny / cringe / rage). Одна хук-реплика, не склейка соседей. Без речи / игра / тишина отбрасываются. Кэш: `hooks.json`.
+Отдельный Gemini (`HOOK_PROMPT`): 12–18 с вырванных фраз. Каждый кусок ASR может быть ~20 с — модель выбирает короткий `quote` внутри кирпича (куски a/b/c), монтаж режет только эту фразу. Смех/ор в events — бонус к тексту, не отдельный хук. Кэш: `hooks.json`.
 
 ## 7. Reduce: выбор клипов и длины
 
@@ -100,7 +100,7 @@ Gemini `find_bookends` смотрит первые ~20 мин и последн�
 10. `verify_highlight_clips` — Whisper вырезки, сверка со `script`, сдвиг края по cue (до 3 кругов). Greeting/hook/farewell не трогаем.
 11. снова `enforce_non_hook_disjoint`; если сумма > потолка — `fit_clip_budget`.
 
-`--keep-plan`: snap/VAD/reduce/добор не трогаются; всё равно local Whisper split + word-snap + clamp фейдов + проверка `script` (если поля нет — Gemini собирает его из реплик).
+`--keep-plan`: сборка из готового `highlight.json` **ровно по его таймкодам** — без Gemini, VAD, word-snap, проверки `script` и без повторного подтягивания краёв. 1080p режется так же, как 240p-превью.
 
 Подробности: [cuts.md](cuts.md).
 
@@ -156,9 +156,19 @@ Gemini `find_bookends` смотрит первые ~20 мин и последн�
 | --- | --- | --- | --- | --- |
 | нет | заново при отсутствии кэша | заново | заново | заново |
 | `--from-cache` | кэш | bookends/hooks/candidates/title из файлов, если есть | **пересчёт** | заново |
-| `--keep-plan` (включает from-cache) | кэш | клипы как в `highlight.json` | только local Whisper split + clamp fade | пересборка |
+| `--keep-plan` (включает from-cache) | кэш | клипы как в `highlight.json` | нет, таймкоды 1-в-1 | пересборка |
 
 Типично: сначала `-q 240`, потом `--keep-plan -q 1080`.
+
+## Устойчивость (ночной прогон)
+
+Временные сбои (сеть, YouTube 429/5xx, ffmpeg/NVENC flake) и «подозрительные» логические ошибки (пустой ответ Gemini → «нет моментов», «Gemini не ответил», пустая расшифровка) **не роняют джоб сразу**:
+
+1. Короткий `retry_call` внутри операции.
+2. Длинный cooldown (1–15 мин) и авто-повтор джоба с `--from-cache` (до 5 раз); при необходимости сбрасываются только `candidates.json` / `hooks.json`, ASR/wav сохраняются.
+3. Hard-fatal без повтора: отмена пользователем, нет входного файла/URL, OAuth `invalid_grant`.
+
+После успешной заливки переводы/обложка/плейлист — soft-fail (ролик уже на канале). Пустой хайлайт за успех не выдаём.
 
 ## Режимы
 
