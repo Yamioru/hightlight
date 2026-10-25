@@ -178,6 +178,11 @@ class SileroWavTests(unittest.TestCase):
         import numpy as np
         import soundfile as sf
 
+        try:
+            import torch  # noqa: F401
+        except ImportError:
+            self.skipTest("torch не установлен (CI без ML-зависимостей)")
+
         import highlight.asr_local as asr
 
         with tempfile.TemporaryDirectory() as tmp:

@@ -5,9 +5,37 @@ build-backend = "setuptools.build_meta"
 [project]
 name = "highlight"
 version = "0.3.0"
-description = "CLI и локальный UI: хайлайт YouTube-стримов (истории + вспышки) с локальным GPU ASR"
+description = "Хайлайты и Shorts из YouTube-стримов: локальный GPU ASR, отбор моментов через Gemini, монтаж ffmpeg и публикация на канал"
 readme = "README.md"
+license = { text = "MIT" }
+authors = [{ name = "Yamioru" }]
 requires-python = ">=3.10"
+keywords = [
+  "youtube",
+  "twitch",
+  "highlights",
+  "shorts",
+  "whisper",
+  "gemini",
+  "ffmpeg",
+  "video-editing",
+  "stream",
+]
+classifiers = [
+  "Development Status :: 4 - Beta",
+  "Environment :: Console",
+  "Environment :: Web Environment",
+  "Intended Audience :: End Users/Desktop",
+  "License :: OSI Approved :: MIT License",
+  "Natural Language :: Russian",
+  "Operating System :: Microsoft :: Windows",
+  "Programming Language :: Python :: 3",
+  "Programming Language :: Python :: 3.10",
+  "Programming Language :: Python :: 3.11",
+  "Programming Language :: Python :: 3.12",
+  "Topic :: Multimedia :: Video",
+  "Topic :: Multimedia :: Sound/Audio :: Speech",
+]
 dependencies = [
   "yt-dlp>=2024.8.0",
   "google-genai>=1.0.0",
@@ -37,7 +65,16 @@ dependencies = [
 ]
 
 [project.optional-dependencies]
-# torch with CUDA install separately, see README
+# torch с CUDA ставится отдельно, см. README.
+dev = [
+  "ruff>=0.6.0",
+]
+
+[project.urls]
+Homepage = "https://github.com/Yamioru/hightlight"
+Documentation = "https://github.com/Yamioru/hightlight/tree/main/docs"
+Issues = "https://github.com/Yamioru/hightlight/issues"
+Changelog = "https://github.com/Yamioru/hightlight/blob/main/CHANGELOG.md"
 
 [project.scripts]
 highlight = "highlight.cli:main"
@@ -50,3 +87,17 @@ where = ["src"]
 
 [tool.setuptools.package-data]
 "highlight.ui" = ["static/*"]
+
+[tool.ruff]
+line-length = 100
+target-version = "py310"
+src = ["src", "tests"]
+
+[tool.ruff.lint]
+# Базовый набор: ошибки pyflakes, синтаксис, импорты.
+select = ["E", "F", "W", "I"]
+# E501 — длину строк не проверяем; E741 — короткие l/t/r/b в геометрии кадров.
+ignore = ["E501", "E741"]
+
+[tool.ruff.lint.isort]
+known-first-party = ["highlight"]

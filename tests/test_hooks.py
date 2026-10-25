@@ -41,7 +41,7 @@ class GigaamHookPoolTests(unittest.TestCase):
         self.assertTrue(any(u.id == 1 for u in pool))
 
     def test_fallback_hooks_when_gemini_empty(self) -> None:
-        utts = [_u(0, 0, "я дебил блин"), _u(1, 20, "всем пока я иду нахуй")]
+        utts = [_u(0, 0, "я дебил блин"), _u(1, 20, "всё, выключаю это нахуй")]
         cands = [
             Candidate(0, 40, 0.8, ["rage"], "x", "дебил"),
         ]

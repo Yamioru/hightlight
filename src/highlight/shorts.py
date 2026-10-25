@@ -11,10 +11,14 @@ from typing import Any, Callable
 from PIL import Image
 
 from highlight.chapters import format_title_file
+from highlight.clip_verify import ScriptVerifyDropped, verify_short_story
 from highlight.config import (
     BOOKEND_KINDS,
     DOWNLOAD_PAD,
     SHORT_CTA_DEFAULT,
+    SHORT_END_AUDIO_FADE_SEC,
+    SHORT_END_PAD_SEC,
+    SHORT_END_VIDEO_FADE_SEC,
     SHORT_H,
     SHORT_HASHTAGS,
     SHORT_INTERNAL_SILENCE_SEC,
@@ -22,9 +26,6 @@ from highlight.config import (
     SHORT_MIN_STORY_SEC,
     SHORT_RAW_PAD_SEC,
     SHORT_SKIP_STUB_SEC,
-    SHORT_END_PAD_SEC,
-    SHORT_END_AUDIO_FADE_SEC,
-    SHORT_END_VIDEO_FADE_SEC,
     SHORT_TOP_MAX_RATIO,
     SHORT_TOP_MIN_RATIO,
     SHORT_TOP_RATIO,
@@ -40,7 +41,6 @@ from highlight.config import (
     write_json,
 )
 from highlight.cover import extract_frame, render_cover, render_short_cta_png
-from highlight.clip_verify import ScriptVerifyDropped, verify_short_story
 from highlight.editor import cut_normalized, prepare_clips
 from highlight.models import Candidate, HighlightClip, HighlightMeta, Mode, ShortPlan, Utterance
 from highlight.selector import (
@@ -1894,7 +1894,7 @@ def _compose_vertical(
     auto_layout: bool = False,
     no_captions: bool = False,
 ) -> Path:
-    from highlight.config import run_cmd, which_ffmpeg, which_ffprobe
+    from highlight.config import which_ffmpeg, which_ffprobe
 
     ffmpeg = which_ffmpeg()
     if on_progress:

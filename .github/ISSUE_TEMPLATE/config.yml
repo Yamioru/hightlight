@@ -1,0 +1,8 @@
+blank_issues_enabled: true
+contact_links:
+  - name: Документация
+    url: https://github.com/Yamioru/hightlight/tree/main/docs
+    about: Пайплайн, нарезка, Shorts, YouTube, UI и справка по CLI
+  - name: FAQ и типичные ошибки
+    url: https://github.com/Yamioru/hightlight/blob/main/docs/faq.md
+    about: NVENC, квоты Gemini, 403 от YouTube, OAuth

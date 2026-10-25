@@ -11,7 +11,7 @@ highlight URL [--mode mix|hype|stories|both]
              [--video-encoder gpu|cpu|auto]
              [--chat-nicks path.txt] [--credits-music path.mp3]
              [--skip-topics path.txt] [--avoid-topics path.txt]
-             [--intro-sound path.mp3]
+             [--hook-examples path.txt] [--intro-sound path.mp3]
              [--skip-download] [--from-cache] [--keep-plan]
              [--no-cover] [--no-short] [--subs]
              [-o output] [-q 240|360|720|1080]
@@ -49,7 +49,9 @@ highlight ui [--port 8765] [-o output] [--no-browser]
 
 | Переменная | Зачем |
 | --- | --- |
-| `GEMINI_API_KEY` | Обязательно. Отбор клипов, переводы, игра, темы. |
+| `GEMINI_API_KEY` | Обязательно. Один или несколько ключей через запятую/пробел. |
+| `GEMINI_API_KEYS` | Альтернатива: список ключей (если задан — важнее `GEMINI_API_KEY`). При лимите RPM/RPD свап на следующий ключ/модель. |
+| `GEMINI_REQUEST_LOG` | JSONL-лог каждого `generate_content` (по умолчанию `logs/gemini_requests.jsonl`). |
 | `GEMINI_MODEL` | Первая модель в цепочке. Иначе `gemini-3.7-flash` → 3.6 → 3.5 → 2.5. Минутный 429 — сначала ждём до 30 с и пробуем ту же модель, повторный 429 — следующая. |
 | `GEMINI_MAP_CONCURRENCY` | Сколько окон map слать сразу. По умолчанию 9 (бесплатный Flash ≈ 10 RPM). |
 | `GROQ_API_KEY` | Только `--asr groq`. |
@@ -60,7 +62,7 @@ highlight ui [--port 8765] [-o output] [--no-browser]
 | `YT_OAUTH_TOKEN` | Кэш токена; иначе `.yt_oauth_token.json`. |
 | `HIGHLIGHT_VIDEO_ENCODER` | `gpu` / `cpu` / `auto`. |
 
-Torch с CUDA ставится отдельно (индекс cu124), не из `pip install -e .`.
+Torch с CUDA ставится отдельно (индекс cu124), не из `pip install -e .`. Для тестов и CI без GPU — `requirements-ci.txt` (см. [development.md](development.md)).
 
 ## Дерево output
 
@@ -79,7 +81,7 @@ output/
     asr/                        чанки Whisper
     youtube_tags.txt            опционально, только этот стрим
     chat_nicks.txt              опционально
-    skip_topics.txt / avoid_topics.txt
+    skip_topics.txt / avoid_topics.txt / hook_examples.txt
     youtube_schedule.json       копия ledger
     media_highlight_240p/       нарезанные клипы
     media_highlight_1080p/
@@ -108,7 +110,7 @@ output/
       shorts_draft/1/ …
 ```
 
-Корень репо (gitignore): `youtube_tags.txt`, `skip_topics.txt`, `avoid_topics.txt`, `youtube_schedule.json`, `.yt_oauth_token.json`, `.env`.
+Корень репо (gitignore): `youtube_tags.txt`, `skip_topics.txt`, `avoid_topics.txt`, `hook_examples.txt`, `youtube_schedule.json`, `.yt_oauth_token.json`, `.env`. Для каждого текстового списка в репозитории есть `*.example.txt`.
 
 Обязательный ассет: `assets/intro.mp3`. Титры: `assets/credits.mp3` под ники.
 
@@ -153,16 +155,18 @@ output/
 
 ## Модули → файлы
 
-См. [architecture.md](../architecture.md). Тесты: `tests/test_reliable_jobs.py`, `tests/test_youtube_playlist.py`.
+См. [architecture.md](../architecture.md). Тесты — в `tests/`, по файлу на область (`test_reliable_jobs.py`, `test_shorts_index.py`, `test_gemini_client.py`, …); запуск описан в [development.md](development.md).
 
 ## Модели и API
 
-- Gemini текст: цепочка 3.7 → 3.6 → 3.5 → 2.5. RPM у каждой модели свой: первый 429 — ждём (до 30 с) и повторяем ту же модель; повторный — блокируем её до конца минутного окна и берём следующую. Пока модель работает, на ней и остаёмся (без пинг-понга между приоритетами). RPD — модель мертва до конца дня, в лог пишется кусок ответа с доказательством. Пустой/битый ответ (не JSON) — 3 попытки с backoff, потом модель остывает на 20 с и пробуем следующую; общий дедлайн вызова 5 мин. Локализация предпочитает быстрый flash, без thinking.
+- Gemini текст: цепочка 3.7 → 3.6 → 3.5 → 2.5. Можно несколько API-ключей (`GEMINI_API_KEY=a,b` или `GEMINI_API_KEYS`). Лимиты считаются на пару ключ+модель: RPM — wait-first, потом другой ключ/модель; RPD — ключ+модель мёртвы до конца дня. Каждый `generate_content` пишется в `logs/gemini_requests.jsonl` (override: `GEMINI_REQUEST_LOG`). Локализация предпочитает быстрый flash, без thinking.
 - Local: faster-whisper, diarize, PANNs, silero-vad, rembg, SDXL-Turbo, YuNet.
 - Groq: `whisper-large-v3-turbo`.
 - YouTube Data API v3: `videos.insert/update`, `thumbnails.set`, `playlistItems`, `channels.list`. Game title — нет.
 
 ## Типичные сбои
+
+Подробнее с решениями — [faq.md](faq.md).
 
 - Нет `assets/intro.mp3` — сборка падает.
 - 403 googlevideo — cookies / PO token / другой player client; не ffmpeg `-ss` по progressive URL.

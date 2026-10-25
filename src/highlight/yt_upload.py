@@ -7,7 +7,13 @@ from typing import Any, Callable
 from googleapiclient.errors import HttpError
 from googleapiclient.http import MediaFileUpload
 
-from highlight.config import fit_youtube_tags, load_youtube_tags, resolve_upload_category, resolve_upload_tags, youtube_snippet_language
+from highlight.config import (
+    fit_youtube_tags,
+    load_youtube_tags,
+    resolve_upload_category,
+    resolve_upload_tags,
+    youtube_snippet_language,
+)
 from highlight.yt_localize import (
     parse_title_file,
     upload_thumbnail,

@@ -8,7 +8,6 @@ import typer
 from rich.console import Console
 
 from highlight.config import (
-    ASR_COMPUTE_TYPE,
     ASR_DEVICE_DEFAULT,
     ASR_ENGINE_DEFAULT,
     DEFAULT_ASR,
@@ -74,6 +73,7 @@ def run_cmd(
     credits_music: Annotated[Path | None, typer.Option("--credits-music", help="Музыка под титры")] = None,
     skip_topics: Annotated[Path | None, typer.Option("--skip-topics", help="Жёсткий запрет тем")] = None,
     avoid_topics: Annotated[Path | None, typer.Option("--avoid-topics", help="Темы лучше не вставлять")] = None,
+    hook_examples: Annotated[Path | None, typer.Option("--hook-examples", help="Фразы-ориентиры стримера для холодного открытия")] = None,
     intro_sound: Annotated[Path | None, typer.Option("--intro-sound", help="Стинг заставки")] = None,
     no_short: Annotated[
         bool,
@@ -133,6 +133,7 @@ def run_cmd(
                 credits_music=credits_music,
                 skip_topics=skip_topics,
                 avoid_topics=avoid_topics,
+                hook_examples=hook_examples,
                 intro_sound=intro_sound,
                 keep_plan=keep_plan,
                 no_short=no_short,
@@ -381,7 +382,12 @@ def short_cmd(
             console.print(f"[red]{exc}[/]")
             raise typer.Exit(1) from exc
     try:
-        from highlight.config import asr_engine_scope, parse_asr_engine, parse_video_encoder, video_encoder_scope
+        from highlight.config import (
+            asr_engine_scope,
+            parse_asr_engine,
+            parse_video_encoder,
+            video_encoder_scope,
+        )
 
         try:
             parse_video_encoder(video_encoder)

@@ -283,11 +283,35 @@ def mode_output_name(mode: str) -> str:
     return "highlight" if mode == "mix" else mode
 
 
+def split_gemini_api_keys(raw: str) -> tuple[str, ...]:
+    """Split GEMINI_API_KEY / GEMINI_API_KEYS on commas, semicolons, or whitespace."""
+    parts = re.split(r"[\s,;]+", (raw or "").strip())
+    out: list[str] = []
+    for part in parts:
+        item = part.strip()
+        if item and item not in out:
+            out.append(item)
+    return tuple(out)
+
+
+def gemini_api_keys() -> tuple[str, ...]:
+    """One or more Gemini API keys. GEMINI_API_KEYS wins, else GEMINI_API_KEY (multi ok)."""
+    multi = (os.getenv("GEMINI_API_KEYS") or "").strip()
+    single = (os.getenv("GEMINI_API_KEY") or "").strip()
+    keys = split_gemini_api_keys(multi) if multi else ()
+    if not keys:
+        keys = split_gemini_api_keys(single)
+    if not keys:
+        raise RuntimeError(
+            "Нет GEMINI_API_KEY. Скопируйте .env.example в .env и вставьте ключ "
+            "(можно несколько через запятую или GEMINI_API_KEYS=...)."
+        )
+    return keys
+
+
 def gemini_api_key() -> str:
-    key = os.getenv("GEMINI_API_KEY", "").strip()
-    if not key:
-        raise RuntimeError("Нет GEMINI_API_KEY. Скопируйте .env.example в .env и вставьте ключ.")
-    return key
+    """Active/first Gemini API key (compat). Prefer gemini_api_keys() for failover."""
+    return gemini_api_keys()[0]
 
 
 def gemini_models() -> tuple[str, ...]:
@@ -714,48 +738,23 @@ def apply_short_highlight_link(text: str, yt_id: str) -> str:
 
 # YouTube snippet.tags — суммарно ≤ 500 символов (лимит API).
 # Пробел в теге YouTube считает как кавычки вокруг фразы (+2 к лимиту).
+# Нейтральный запасной список. Свой ник, игру и ключевые слова канала
+# положите в youtube_tags.txt (см. youtube_tags.example.txt).
 DEFAULT_YT_TAGS: tuple[str, ...] = (
-    "Cake",
-    "C_a_k_e",
-    "Кекс",
+    "стрим",
+    "хайлайты",
+    "хайлайт",
+    "лучшие моменты",
+    "нарезка стрима",
+    "смешные моменты",
     "прохождение",
-    "твич хайлайты",
-    "прохождения",
-    "Хайлайты",
-    "Стример Кейк",
-    "Стример Кекс",
     "twitch",
     "highlights",
-    "лучшие моменты",
-    "stream",
+    "stream highlights",
+    "funny moments",
+    "gaming",
     "games",
-    "top",
-    "дота2",
-    "дота",
-    "дота2моменты",
-    "дота2фан",
-    "дота2мем",
-    "фейлы",
-    "фейл",
-    "dota",
-    "dota2",
-    "dota2live",
-    "dota2highlights",
-    "dota2clips",
-    "dota2shorts",
-    "dota2stream",
-    "дота2стрим",
-    "dotawtf",
-    "dota wtf",
-    "dota 7.33",
-    "7.38 обзор",
-    "7.38 баги",
-    "патч 7.38",
-    "7.38 дота",
-    "абуз 7.38",
-    "баг 7.38",
-    "дота 7.38",
-    "мета 7.38",
+    "shorts",
 )
 YT_TAGS_MAX_CHARS = 500
 YT_TAG_MAX_CHARS = 30

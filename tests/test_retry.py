@@ -116,7 +116,7 @@ class JobAutoRetryTests(unittest.TestCase):
                     "run",
                     "test2",
                     work,
-                    params={"url": "https://youtu.be/P8AI1Z8ILw8", "from_cache": False},
+                    params={"url": "https://youtu.be/TESTSTREAM1", "from_cache": False},
                 )
                 deadline = time.time() + 10
                 while job.status not in {"ok", "error", "cancelled"} and time.time() < deadline:

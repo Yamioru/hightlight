@@ -7,6 +7,7 @@ from typing import Callable
 
 from PIL import Image
 
+from highlight.chapters import format_title_file
 from highlight.config import (
     AUDIO_XFADE,
     BRIDGE_SEC,
@@ -33,7 +34,6 @@ from highlight.config import (
     which_ffmpeg,
     which_ffprobe,
 )
-from highlight.chapters import format_title_file
 from highlight.cover import extract_frame, hype_cover_lines, render_cover
 from highlight.credits import render_credits
 from highlight.models import HighlightClip, HighlightMeta, Mode

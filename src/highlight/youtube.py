@@ -391,9 +391,6 @@ def parse_json3(raw: str) -> list[Cue]:
 def parse_vtt(raw: str) -> list[Cue]:
     cues: list[Cue] = []
     blocks = re.split(r"\n\s*\n", raw.replace("\r\n", "\n"))
-    ts_re = re.compile(
-        r"(\d{1,2}:)?\d{2}:\d{2}[.,]\d{3}\s*-->\s*(\d{1,2}:)?\d{2}:\d{2}[.,]\d{3}"
-    )
     for block in blocks:
         lines = [ln.strip("\ufeff") for ln in block.split("\n") if ln.strip()]
         if not lines or lines[0].startswith("WEBVTT") or lines[0].startswith("NOTE"):

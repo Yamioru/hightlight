@@ -1,8 +1,15 @@
+# Секреты и локальные настройки
 .env
+.yt_oauth_token.json
+client_secret*.json
 skip_topics.txt
 avoid_topics.txt
+hook_examples.txt
 youtube_tags.txt
 youtube_schedule.json
+saved.txt
+
+# Python
 .venv/
 venv/
 __pycache__/
@@ -10,30 +17,33 @@ __pycache__/
 *.egg-info/
 dist/
 build/
-output/
 .pytest_cache/
 .mypy_cache/
-.yt_oauth_token.json
-client_secret*.json
-saved.txt
-*.mp4
-*.mkv
-*.webm
-*.wav
-*.mp3
-!assets/*.mp3
-!assets/*.onnx
-*.flac
-*.jpg
-*.png
+.ruff_cache/
 
+# Рабочие данные пайплайна
+output/
+logs/
+*.log
+
+# Медиа (кроме ассетов проекта и скриншотов документации)
 *.mp4
 *.mkv
 *.webm
 *.wav
 *.mp3
-!assets/*.mp3
-!assets/*.onnx
 *.flac
 *.jpg
+*.jpeg
 *.png
+*.onnx
+!assets/*.mp3
+!assets/*.onnx
+!docs/images/*.png
+!docs/images/*.jpg
+
+# IDE / OS
+.vscode/
+.idea/
+.DS_Store
+Thumbs.db

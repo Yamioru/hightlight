@@ -6,8 +6,6 @@ from highlight.config import (
     BOOKEND_KINDS,
     BOOKEND_MAX_UTTERANCES,
     BOOKEND_MIN_SEC,
-    FAREWELL_MAX_SEC,
-    GREETING_MAX_SEC,
     HOOK_CLIP_MAX,
     HOOK_CLIP_MIN,
     HOOK_CLIP_SLACK,

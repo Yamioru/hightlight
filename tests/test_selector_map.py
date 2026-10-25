@@ -34,7 +34,7 @@ class MapConcurrencyTests(unittest.TestCase):
         peak = 0
         calls = 0
 
-        def fake_gemini(prompt: str, *, temperature: float) -> dict:
+        def fake_gemini(prompt: str, *, temperature: float, label: str = "") -> dict:
             nonlocal inflight, peak, calls
             with lock:
                 inflight += 1

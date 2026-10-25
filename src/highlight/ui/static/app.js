@@ -50,7 +50,10 @@ function setLogStatus(text) {
     cancelled: "остановлено",
     interrupted: "прервано",
   };
-  $("logStatus").textContent = labels[text] || text;
+  const el = $("logStatus");
+  el.textContent = labels[text] || text;
+  // Цвет бейджа в CSS зависит от data-status; произвольные тексты — нейтральные.
+  el.dataset.status = labels[text] ? text : "busy";
 }
 
 function updateJobActions() {

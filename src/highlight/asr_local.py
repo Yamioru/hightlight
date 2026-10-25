@@ -28,7 +28,6 @@ from highlight.config import (
 from highlight.models import Cue
 from highlight.transcript import assign_streamer_roles, cues_to_utterances
 
-
 ProgressCb = Callable[[str], None] | None
 
 
@@ -214,7 +213,7 @@ def _whisper_cues(
 ) -> list[Cue]:
     cache_dir.mkdir(parents=True, exist_ok=True)
     try:
-        from faster_whisper import WhisperModel
+        from faster_whisper import WhisperModel  # noqa: F401 — проверка, что пакет установлен
     except ImportError as exc:
         raise RuntimeError(
             "Нет faster-whisper. Установите: pip install faster-whisper "
@@ -555,7 +554,8 @@ def _panns_events(
         _ensure_panns_labels()
         ckpt = _ensure_panns_checkpoint(on_progress=on_progress)
         import soundfile as sf
-        from panns_inference import AudioTagging, labels as panns_labels
+        from panns_inference import AudioTagging
+        from panns_inference import labels as panns_labels
     except Exception as exc:
         if on_progress:
             on_progress(f"panns-inference недоступен ({exc}) — без событий")

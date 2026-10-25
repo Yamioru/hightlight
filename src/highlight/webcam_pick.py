@@ -189,6 +189,7 @@ def _preview_candidates(highlight_dir: Path) -> list[tuple[Path, float]]:
 def _drag_box_window(img: Image.Image) -> Box | None:
     try:
         import tkinter as tk
+
         from PIL import ImageTk
     except Exception as exc:
         raise RuntimeError(

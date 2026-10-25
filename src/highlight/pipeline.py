@@ -7,35 +7,42 @@ from pathlib import Path
 from rich.console import Console
 from rich.progress import Progress, SpinnerColumn, TextColumn
 
-from highlight.config import (
-    ASR_COMPUTE_TYPE,
-    ASR_DEVICE_DEFAULT,
-    ASR_ENGINE_DEFAULT,
-    FAREWELL_MAX_SEC,
-    GREETING_MAX_SEC,
-    BOOKEND_KINDS,
-    DEFAULT_ASR,
-    DOWNLOAD_PAD,
-    FULL_SOURCE_MAX_HEIGHT,
-    MAX_DURATION_MIN,
-    MIN_DURATION_MIN,
-    PREFERRED_DURATION_MIN,
-    WHISPER_MODEL_DEFAULT,
-    find_intro_sound,
-    mode_output_name,
-    normalize_quality,
-    parse_asr_engine,
-    bind_asr_engine,
-    write_json,
-    gemini_map_concurrency,
-)
 from highlight.chapters import (
     apply_real_chapters,
     format_timecode_blocks,
     format_title_file,
 )
+from highlight.clip_verify import verify_highlight_clips
+from highlight.config import (
+    ASR_COMPUTE_TYPE,
+    ASR_DEVICE_DEFAULT,
+    ASR_ENGINE_DEFAULT,
+    BOOKEND_KINDS,
+    DEFAULT_ASR,
+    DOWNLOAD_PAD,
+    FAREWELL_MAX_SEC,
+    FULL_SOURCE_MAX_HEIGHT,
+    GREETING_MAX_SEC,
+    MAX_DURATION_MIN,
+    MIN_DURATION_MIN,
+    PREFERRED_DURATION_MIN,
+    WHISPER_MODEL_DEFAULT,
+    bind_asr_engine,
+    find_intro_sound,
+    gemini_map_concurrency,
+    mode_output_name,
+    normalize_quality,
+    parse_asr_engine,
+    write_json,
+)
 from highlight.credits import credits_duration, find_nicks_file, load_nicks
-from highlight.editor import assemble, bridge_duration, intro_duration, pick_thumb_from_clips, prepare_clips
+from highlight.editor import (
+    assemble,
+    bridge_duration,
+    intro_duration,
+    pick_thumb_from_clips,
+    prepare_clips,
+)
 from highlight.models import AsrBackend, Candidate, HighlightMeta, Mode, Utterance, VideoMeta
 from highlight.selector import find_bookends, find_hooks, map_candidates, reduce_highlight
 from highlight.snap import (
@@ -51,14 +58,25 @@ from highlight.snap import (
     snap_clips,
     snap_hooks,
 )
-from highlight.srtutil import write_highlight_srt
 from highlight.speech_trim import (
     clamp_fades_to_speech,
     fragments_for_work,
     split_clips_on_local_speech,
     trim_highlight_clips,
 )
-from highlight.clip_verify import verify_highlight_clips
+from highlight.srtutil import write_highlight_srt
+from highlight.topics import (
+    apply_middle_skip,
+    carve_clip,
+    filter_candidates,
+    filter_hooks,
+    find_avoid_topics_file,
+    find_hook_examples_file,
+    find_skip_topics_file,
+    load_avoid_topics,
+    load_hook_examples,
+    load_skip_topics,
+)
 from highlight.transcript import (
     assign_streamer_roles,
     cues_from_captions,
@@ -68,16 +86,6 @@ from highlight.transcript import (
 )
 from highlight.vad_snap import edge_records, refine_clips_with_vad
 from highlight.word_snap import refine_clips_with_words
-from highlight.topics import (
-    apply_middle_skip,
-    carve_clip,
-    filter_candidates,
-    filter_hooks,
-    find_avoid_topics_file,
-    find_skip_topics_file,
-    load_avoid_topics,
-    load_skip_topics,
-)
 from highlight.youtube import (
     complete_stream_meta,
     download_audio,
@@ -110,6 +118,7 @@ def run_pipeline(
     credits_music: Path | None = None,
     skip_topics: Path | None = None,
     avoid_topics: Path | None = None,
+    hook_examples: Path | None = None,
     intro_sound: Path | None = None,
     keep_plan: bool = False,
     no_short: bool = False,
@@ -168,6 +177,10 @@ def run_pipeline(
         console.print(f"запрещённые темы: {len(skip_list)} ({skip_path})")
     if avoid_list:
         console.print(f"лучше не вставлять: {len(avoid_list)} ({avoid_path})")
+    hook_examples_path = find_hook_examples_file(work, hook_examples)
+    hook_examples_list = load_hook_examples(hook_examples_path)
+    if hook_examples_list:
+        console.print(f"фразы-ориентиры для хуков: {len(hook_examples_list)} ({hook_examples_path})")
     utterances = tag_speech_kinds(utterances, nicks=nicks)
     cache_name = "utterances_local.json" if asr == "local" else "utterances.json"
     write_json(work / cache_name, [asdict(u) for u in utterances])
@@ -278,6 +291,7 @@ def run_pipeline(
             from_cache=from_cache,
             skip_topics=skip_list,
             avoid_topics=avoid_list,
+            hook_examples=hook_examples_list,
         )
         hooks = snap_hooks(hooks, utterances)
         write_json(work / "hooks.json", [asdict(h) for h in hooks])
@@ -886,6 +900,7 @@ def _load_hooks(
     from_cache: bool,
     skip_topics: list[str] | None = None,
     avoid_topics: list[str] | None = None,
+    hook_examples: list[str] | None = None,
 ) -> list:
     from highlight.models import HighlightClip
 
@@ -906,7 +921,11 @@ def _load_hooks(
             return hooks
         console.print("hooks.json пустой — собираю заново")
     return find_hooks(
-        utterances, candidates, skip_topics=skip_topics, avoid_topics=avoid_topics
+        utterances,
+        candidates,
+        skip_topics=skip_topics,
+        avoid_topics=avoid_topics,
+        hook_examples=hook_examples,
     )
 
 

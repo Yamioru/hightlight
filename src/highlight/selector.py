@@ -6,7 +6,6 @@ import time
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from typing import Any
 
-from google import genai
 from google.genai import types
 
 from highlight.config import (
@@ -29,21 +28,31 @@ from highlight.config import (
     SHORT_MAX_SEC,
     SHORT_MIN_STORY_SEC,
     SHORT_SKIP_START_SEC,
-    apply_short_highlight_link,
     WINDOW_OVERLAP,
     WINDOW_SEC,
+    apply_short_highlight_link,
     check_cancelled,
     format_ts_short,
-    gemini_api_key,
     gemini_map_concurrency,
     gemini_models,
     parse_json_loose,
     sleep_backoff,
 )
+from highlight.gemini_client import (
+    api_key_id,
+    block_pair,
+    client_for,
+    log_gemini_request,
+    next_pair,
+    note_key_swap,
+    note_success,
+    ready_pairs,
+    resolve_keys,
+    skip_missing_pair,
+    wait_s_pairs,
+)
 from highlight.gemini_limit import (
-    GATE as _GEMINI_LIMITS,
     classify_quota,
-    next_fallback,
     sleep_until,
 )
 from highlight.models import (
@@ -62,7 +71,7 @@ from highlight.snap import (
     snap_range,
     split_hook_phrases,
 )
-from highlight.topics import skip_prompt_block, utterance_hits_topic
+from highlight.topics import hook_examples_block, skip_prompt_block, utterance_hits_topic
 
 
 def _esc(text: str) -> str:
@@ -102,6 +111,7 @@ def detect_stream_game(
             description=_esc((description or "")[:1500]),
         ),
         temperature=0.1,
+        label="game",
     )
     game = " ".join(str(data.get("game") or "").split()).strip()
     game_en = " ".join(str(data.get("game_en") or "").split()).strip()
@@ -178,14 +188,7 @@ HOOK_PROMPT = """Ты монтируешь холодное открытие х�
 
 Каждый [id] — это кусок ASR на ~20 секунд, НЕ одна фраза. Внутри «текст» и готовые «куски» a) b) c). Бери ОДИН короткий кусок (2–12 слов), не весь кирпич.
 
-Калибр энергии (примеры ТОНА, не чеклист мемов):
-- «я сосал» — короткое стыдное признание. Если стример буквально так сказал — бери в приоритете.
-- «67» / «six seven» — хаотичный выкрик без смысла; только живая реакция, не зачитывание мема.
-- «ну да, я обосрался»
-- «я разобью этот монитор сейчас»
-- «я дебил блин»
-- «всем пока я иду нахуй»
-
+{examples_block}
 НЕ собирай мемы. Не бери фразу только потому что это тренд. Нужно то, что смешно или кринжово, когда ЭТОТ стример это говорит — самосожжение, неловкость, тильт, панчлайн из его контекста.
 
 Смесь вкусов:
@@ -483,6 +486,7 @@ def find_bookends(
             skip_block=skip_prompt_block(skip_topics or [], avoid_topics or []),
         ),
         temperature=0.2,
+        label="bookends",
     )
     greeting = _bookend_clip(data.get("greeting"), utterances, kind="greeting")
     farewell = _bookend_clip(data.get("farewell"), utterances, kind="farewell")
@@ -493,8 +497,8 @@ def find_bookends(
     return greeting, farewell
 
 
+# Общие маркеры тильта/самоиронии для запасного отбора без Gemini.
 _HOOK_KEYWORDS = (
-    "сосал",
     "обосрал",
     "обосрался",
     "кринж",
@@ -513,6 +517,7 @@ def find_hooks(
     candidates: list[Candidate] | None = None,
     skip_topics: list[str] | None = None,
     avoid_topics: list[str] | None = None,
+    hook_examples: list[str] | None = None,
 ) -> list[HighlightClip]:
     banned = list(skip_topics or []) + list(avoid_topics or [])
     pool = _hook_pool(utterances, candidates or [], banned)
@@ -529,9 +534,11 @@ def find_hooks(
             data = _gemini_json(
                 HOOK_PROMPT.format(
                     body=_esc(_format_hook_utterances(pool)),
+                    examples_block=hook_examples_block(hook_examples),
                     skip_block=skip_prompt_block(skip_topics or [], avoid_topics or []),
                 ),
                 temperature=0.75,
+                label="hooks",
             )
     except Exception:
         data = {}
@@ -595,6 +602,7 @@ def pick_short_moments(
                     stories_block=_esc(_format_short_stories(stories, utterances)),
                 ),
                 temperature=0.55,
+                label="shorts",
             )
         except Exception:
             data = {}
@@ -683,6 +691,7 @@ def pick_short_candidates(
                 stories_block=_esc(_format_short_stories(pool, utterances)),
             ),
             temperature=0.45,
+            label="short_candidates",
         )
         raw = data.get("shorts")
         if isinstance(raw, list):
@@ -948,6 +957,7 @@ def pick_topic_cue_spans(
     data = _gemini_json(
         TOPIC_CUE_PROMPT.format(body="\n\n".join(chunks)),
         temperature=0.15,
+        label="topic_cues",
     )
     rows = data.get("clips")
     if not isinstance(rows, list):
@@ -1400,6 +1410,7 @@ def map_candidates(
         data = _gemini_json(
             MAP_PROMPT.format(body=_esc(body), skip_block=skip_block),
             temperature=0.4,
+            label="map",
         )
         out: list[Candidate] = []
         for raw in data.get("candidates") or []:
@@ -1478,7 +1489,7 @@ def reduce_highlight(
             skip_block=skip_block,
         )
         temperature = 0.7
-    data = _gemini_json(prompt, temperature=temperature)
+    data = _gemini_json(prompt, temperature=temperature, label=f"reduce_{mode}")
     try:
         chosen_duration = float(data.get("chosen_duration_min") or 0)
     except (TypeError, ValueError):
@@ -1705,14 +1716,15 @@ def _merge_candidates(cands: list[Candidate]) -> list[Candidate]:
 
 _active_model: str | None = None
 _logged_model_lock = threading.Lock()
-_limit_notices: set[tuple[str, str]] = set()
+_limit_notices: set[tuple[str, str, str]] = set()
 
 
-def _note_gemini_model(model: str) -> None:
+def _note_gemini_model(model: str, key: str = "") -> None:
     global _active_model
     with _logged_model_lock:
-        for key in [item for item in _limit_notices if item[0] == model]:
-            _limit_notices.discard(key)
+        kid = api_key_id(key) if key else ""
+        for item in [row for row in _limit_notices if row[0] == model and (not kid or row[2] == kid)]:
+            _limit_notices.discard(item)
         if _active_model != model:
             if _active_model:
                 print(f"Gemini: {model} (было {_active_model})")
@@ -1722,59 +1734,73 @@ def _note_gemini_model(model: str) -> None:
 
 
 def _note_gemini_limit(
-    model: str, kind: str, fallback: str | None, why: str = ""
+    model: str,
+    kind: str,
+    fallback: str | None,
+    why: str = "",
+    *,
+    key: str = "",
 ) -> None:
-    key = (model, kind)
+    kid = api_key_id(key) if key else ""
+    notice = (model, kind, kid)
     with _logged_model_lock:
-        if key in _limit_notices:
+        if notice in _limit_notices:
             return
-        _limit_notices.add(key)
+        _limit_notices.add(notice)
+        who = f"{model}[{kid}]" if kid else model
         extra = f", беру {fallback}" if fallback else ""
         detail = f" — {why}" if why else ""
-        print(f"Gemini {model}: лимит {kind.upper()}{extra}{detail}")
+        print(f"Gemini {who}: лимит {kind.upper()}{extra}{detail}")
 
 
-def _note_gemini_wait(model: str, wait_s: float) -> None:
-    key = (model, "rpm-wait")
+def _note_gemini_wait(model: str, wait_s: float, *, key: str = "") -> None:
+    kid = api_key_id(key) if key else ""
+    notice = (model, "rpm-wait", kid)
     with _logged_model_lock:
-        if key in _limit_notices:
+        if notice in _limit_notices:
             return
-        _limit_notices.add(key)
-        print(f"Gemini {model}: лимит RPM — жду {wait_s:.0f}с и пробую снова")
+        _limit_notices.add(notice)
+        who = f"{model}[{kid}]" if kid else model
+        print(f"Gemini {who}: лимит RPM — жду {wait_s:.0f}с и пробую снова")
 
 
 def _err_snippet(exc: BaseException, limit: int = 140) -> str:
     return " ".join(str(exc).split())[:limit]
 
 
-def _prefer_active(ready: list[str]) -> str:
-    """Stick to the working model while it is ready — hop only on real blocks."""
-    with _logged_model_lock:
-        if _active_model and _active_model in ready:
-            return _active_model
-    return ready[0]
-
-
-def _gemini_json(prompt: str, *, temperature: float) -> dict[str, Any]:
-    client = genai.Client(api_key=gemini_api_key())
+def _gemini_json(
+    prompt: str,
+    *,
+    temperature: float,
+    label: str = "",
+) -> dict[str, Any]:
+    keys = resolve_keys()
     models = gemini_models()
     last_err: Exception | None = None
     deadline = time.monotonic() + 300.0
     rpm_waits = 0
     empty_fails = 0
+    last_key = keys[0]
     while time.monotonic() < deadline:
         check_cancelled()
-        ready = _GEMINI_LIMITS.ready(models)
-        if not ready:
-            wait = _GEMINI_LIMITS.wait_s(models)
+        pairs = ready_pairs(keys, models)
+        if not pairs:
+            wait = wait_s_pairs(keys, models)
             if wait is None:
                 break
             sleep_until(min(wait, 15.0))
             continue
-        model = _prefer_active(ready)
+        key, model = pairs[0]
+        if key != last_key:
+            note_key_swap(last_key, key, "другой ключ готов")
+            last_key = key
+            rpm_waits = 0
+            empty_fails = 0
+        client = client_for(key)
         use_temp = True
         switched = False
         for attempt in range(3):
+            started = time.perf_counter()
             try:
                 cfg_kwargs: dict[str, Any] = {"response_mime_type": "application/json"}
                 if use_temp:
@@ -1788,10 +1814,33 @@ def _gemini_json(prompt: str, *, temperature: float) -> dict[str, Any]:
                 data = parse_json_loose(text)
                 if not isinstance(data, dict):
                     raise ValueError("Gemini вернул не объект JSON")
-                _note_gemini_model(model)
+                log_gemini_request(
+                    source="selector",
+                    label=label,
+                    key=key,
+                    model=model,
+                    prompt=prompt,
+                    attempt=attempt + 1,
+                    ok=True,
+                    elapsed_ms=(time.perf_counter() - started) * 1000.0,
+                    response_chars=len(text),
+                )
+                _note_gemini_model(model, key)
+                note_success(key, model)
                 return data
             except Exception as exc:
                 last_err = exc
+                log_gemini_request(
+                    source="selector",
+                    label=label,
+                    key=key,
+                    model=model,
+                    prompt=prompt,
+                    attempt=attempt + 1,
+                    ok=False,
+                    elapsed_ms=(time.perf_counter() - started) * 1000.0,
+                    error=str(exc),
+                )
                 msg = str(exc).lower()
                 if use_temp and any(
                     w in msg
@@ -1803,29 +1852,38 @@ def _gemini_json(prompt: str, *, temperature: float) -> dict[str, Any]:
                 if quota:
                     kind, wait_s = quota
                     if kind != "rpd" and rpm_waits < 1:
-                        # Поминутный лимит: сначала ждём и пробуем ТУ ЖЕ модель,
-                        # а не перескакиваем сразу (bursts ≠ исчерпанная квота).
                         rpm_waits += 1
-                        _note_gemini_wait(model, wait_s)
+                        _note_gemini_wait(model, wait_s, key=key)
                         sleep_until(min(max(wait_s, 5.0), 30.0))
                         continue
-                    _GEMINI_LIMITS.block(model, kind, wait_s)
-                    _note_gemini_limit(
-                        model, kind, next_fallback(models, model), _err_snippet(exc)
+                    block_pair(key, model, kind, wait_s)
+                    nxt = next_pair(keys, models, key, model)
+                    fallback = (
+                        f"{nxt[1]}[{api_key_id(nxt[0])}]" if nxt else None
                     )
+                    _note_gemini_limit(
+                        model,
+                        kind,
+                        fallback,
+                        _err_snippet(exc),
+                        key=key,
+                    )
+                    if nxt and nxt[0] != key:
+                        note_key_swap(key, nxt[0], f"лимит {kind.upper()}")
                     switched = True
                     break
                 if "not found" in msg or ("invalid" in msg and "model" in msg):
-                    _GEMINI_LIMITS.skip_missing(model)
+                    skip_missing_pair(key, model)
                     switched = True
                     break
                 empty_fails += 1
                 if empty_fails >= 3:
-                    # Модель стабильно отдаёт пустое/битое — остужаем на 20с
-                    # и даём шанс следующей, вместо того чтобы умереть по таймауту.
-                    _GEMINI_LIMITS.block(model, "rpm", 20.0)
+                    block_pair(key, model, "rpm", 20.0)
                     with _logged_model_lock:
-                        print(f"Gemini {model}: пустой/битый ответ x3 — пробую другую")
+                        print(
+                            f"Gemini {model}[{api_key_id(key)}]: "
+                            f"пустой/битый ответ x3 — пробую другую"
+                        )
                     switched = True
                     break
                 sleep_backoff(attempt, base=3.0)

@@ -10,11 +10,11 @@ from unittest.mock import patch
 
 from PIL import Image
 
+from highlight.config import SHORT_CTA_MAX_CHARS, SHORT_CTA_MAX_WORDS
 from highlight.cover import render_short_cta_png
 from highlight.models import Candidate, HighlightClip, ShortPlan, Utterance
 from highlight.selector import fit_short_cta, reduce_highlight
 from highlight.shorts import _resolve_hook_text, _vertical_filter
-from highlight.config import SHORT_CTA_MAX_CHARS, SHORT_CTA_MAX_WORDS
 from highlight.snap import enforce_non_hook_disjoint
 from highlight.ui.jobs import JobRunner
 from highlight.youtube import _video_formats, find_source_video
@@ -238,7 +238,7 @@ class ReliableBuildTests(unittest.TestCase):
                 "run",
                 "test build",
                 work,
-                params={"url": "https://youtu.be/P8AI1Z8ILw8", "from_cache": False},
+                params={"url": "https://youtu.be/TESTSTREAM1", "from_cache": False},
             )
             deadline = time.time() + 3
             while job.status != "running" and time.time() < deadline:
@@ -251,10 +251,16 @@ class ReliableBuildTests(unittest.TestCase):
             self.assertEqual(job.status, "cancelled")
             self.assertIsNotNone(job.finished)
 
-            data = json.loads((tmp_path / ".ui_jobs.json").read_text(encoding="utf-8"))
-            saved = next(row for row in data["jobs"] if row["id"] == job.id)
+            # Файл обновляется сразу после job.finished — ждём финальную запись.
+            saved: dict = {}
+            while time.time() < deadline:
+                data = json.loads((tmp_path / ".ui_jobs.json").read_text(encoding="utf-8"))
+                saved = next(row for row in data["jobs"] if row["id"] == job.id)
+                if saved["status"] == "cancelled":
+                    break
+                time.sleep(0.01)
             self.assertEqual(saved["status"], "cancelled")
-            self.assertTrue(saved["params"]["url"].endswith("P8AI1Z8ILw8"))
+            self.assertTrue(saved["params"]["url"].endswith("TESTSTREAM1"))
 
     def test_queued_job_is_announced_on_running_log(self) -> None:
         started = threading.Event()
@@ -314,7 +320,7 @@ class ReliableBuildTests(unittest.TestCase):
                                 "kind": "run",
                                 "label": "old build",
                                 "status": "running",
-                                "params": {"url": "https://youtu.be/P8AI1Z8ILw8"},
+                                "params": {"url": "https://youtu.be/TESTSTREAM1"},
                                 "log": ["working"],
                             }
                         ]
@@ -347,7 +353,7 @@ class ReliableBuildTests(unittest.TestCase):
             kind="run",
             label="сборка",
             status="interrupted",
-            params={"url": "https://youtu.be/P8AI1Z8ILw8"},
+            params={"url": "https://youtu.be/TESTSTREAM1"},
         )
         self.assertTrue(run.to_dict()["can_resume"])
 
@@ -1405,7 +1411,11 @@ class SpeechTrimTests(unittest.TestCase):
 
 class YoutubeTagsAndLocalesTests(unittest.TestCase):
     def test_topic_tags_fit_100_chars(self) -> None:
-        from highlight.config import YT_TOPIC_TAGS_MAX_CHARS, compose_youtube_tags, youtube_tags_char_count
+        from highlight.config import (
+            YT_TOPIC_TAGS_MAX_CHARS,
+            compose_youtube_tags,
+            youtube_tags_char_count,
+        )
 
         topic = [
             "Disco Elysium",
@@ -1427,14 +1437,14 @@ class YoutubeTagsAndLocalesTests(unittest.TestCase):
             filter_topic_tags,
         )
 
-        self.assertNotIn("victimcourt", [t.casefold() for t in DEFAULT_YT_TAGS])
+        self.assertTrue(DEFAULT_YT_TAGS)
         kept = filter_topic_tags(
             ["Авито", "истории", "нарезка", "постирония", "хайлайты", "Бесконечное лето"]
         )
         self.assertEqual(kept, ["Авито", "Бесконечное лето"])
         merged = compose_youtube_tags(
             topic=["истории", "Авито", "нарезка"],
-            standard=["Cake"],
+            standard=["Streamer"],
         )
         self.assertIn("Авито", merged)
         self.assertNotIn("истории", merged)
@@ -1447,7 +1457,7 @@ class YoutubeTagsAndLocalesTests(unittest.TestCase):
             youtube_tags_char_count,
         )
 
-        standard = ["Cake", "dota2", "патч 7.38", "мета 7.38"] + [
+        standard = ["Streamer", "dota2", "патч 7.38", "мета 7.38"] + [
             f"filler{i:02d}" for i in range(80)
         ]
         merged = compose_youtube_tags(
@@ -1475,7 +1485,7 @@ class YoutubeTagsAndLocalesTests(unittest.TestCase):
         self.assertEqual(youtube_tags_char_count(["Foo Baz"]), 9)
         long_game = "The Binding of Isaac: Repentance+"
         self.assertGreater(len(long_game), 30)
-        fitted = fit_youtube_tags([long_game, "Isaac", "Cake"])
+        fitted = fit_youtube_tags([long_game, "Isaac", "Streamer"])
         self.assertNotIn(long_game, fitted)
         self.assertIn("Isaac", fitted)
         merged = compose_youtube_tags(
@@ -1607,8 +1617,8 @@ class YoutubeTagsAndLocalesTests(unittest.TestCase):
             )
             title = hl / "title.txt"
             title.write_text("хайлайт\n", encoding="utf-8")
-            tags = resolve_upload_tags(title, standard=["Cake", "twitch"])
-            self.assertEqual(tags, ["Cake", "twitch"])
+            tags = resolve_upload_tags(title, standard=["Streamer", "twitch"])
+            self.assertEqual(tags, ["Streamer", "twitch"])
             self.assertNotIn("Disco Elysium", tags)
             self.assertNotIn("Ким Кицураги", tags)
             self.assertEqual(resolve_upload_category(title), "20")

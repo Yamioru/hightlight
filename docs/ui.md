@@ -9,7 +9,17 @@ highlight ui --port 8765 --no-browser -o output
 
 Windows: **`Запустить Highlight.bat`** — `py -3`, ждёт `/api/health`, открывает браузер. Окно лаунчера не закрывать, пока нужен сервер.
 
-Код: [`ui/app.py`](../src/highlight/ui/app.py), [`ui/jobs.py`](../src/highlight/ui/jobs.py), [`ui/projects.py`](../src/highlight/ui/projects.py), статика в `ui/static/`.
+Код: [`ui/app.py`](../src/highlight/ui/app.py), [`ui/jobs.py`](../src/highlight/ui/jobs.py), [`ui/projects.py`](../src/highlight/ui/projects.py), статика в `ui/static/` (HTML/CSS/JS без сборщика).
+
+## Экран
+
+![Главный экран](images/ui-main.png)
+
+Три колонки: слева **проекты** (по одному на стрим, `output/<id>/`), в центре **карточки этапов** — 1 Собрать хайлайт → 2 Shorts → 3 Обложки → 4 YouTube, справа **лог** текущей задачи и **превью** готовых файлов. Карточки 2–4 активируются, когда выбран проект. Бейдж над логом показывает статус задачи (в очереди / выполняется / готово / ошибка / остановлено / прервано).
+
+| | |
+| --- | --- |
+| ![Shorts](images/ui-shorts.png) | ![YouTube](images/ui-youtube.png) |
 
 ## Правило оператора
 

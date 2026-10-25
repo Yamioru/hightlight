@@ -34,7 +34,7 @@ class KeepPlanEdgesTests(unittest.TestCase):
             )
         ]
         hl = _meta(clips)
-        with tempfile.TemporaryDirectory() as tmp:
+        with tempfile.TemporaryDirectory():
             with (
                 patch.object(
                     pl, "split_clips_on_local_speech", side_effect=AssertionError("VAD")

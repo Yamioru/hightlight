@@ -3,16 +3,19 @@
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
-  <title>Highlight</title>
-  <link rel="stylesheet" href="/static/app.css?v=20260911-asr-switch">
+  <meta name="color-scheme" content="dark">
+  <meta name="theme-color" content="#12110f">
+  <title>Highlight — хайлайты и Shorts из стрима</title>
+  <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect width='32' height='32' rx='7' fill='%2312110f'/%3E%3Crect x='9' y='6' width='6' height='20' rx='1.5' fill='%23e8b86d'/%3E%3Crect x='17' y='11' width='6' height='15' rx='1.5' fill='%23c47a3a'/%3E%3C/svg%3E">
+  <link rel="stylesheet" href="/static/app.css?v=20261025-polish">
 </head>
 <body>
   <header class="top">
     <button type="button" class="brand" id="btnHome" title="Новый хайлайт">
-      <span class="mark"></span>
+      <span class="mark" aria-hidden="true"></span>
       <div>
         <strong>Highlight</strong>
-        <span class="muted">локально · 127.0.0.1</span>
+        <span class="muted">стрим → хайлайт + Shorts · локально</span>
       </div>
     </button>
     <div class="top-tools">
@@ -41,47 +44,51 @@
         <h2>Проекты</h2>
         <div class="side-actions">
           <button type="button" class="primary" id="btnNew">Новый</button>
-          <button type="button" class="ghost" id="btnRefresh" title="Обновить список">↻</button>
+          <button type="button" class="ghost" id="btnRefresh" title="Обновить список" aria-label="Обновить список">↻</button>
         </div>
       </div>
       <ul id="projectList" class="plist"></ul>
-      <p class="hint" id="emptyProjects">Нажмите «Новый» и вставьте ссылку на стрим справа.</p>
+      <p class="hint empty-state" id="emptyProjects">
+        Проектов пока нет.<br>
+        Нажмите <strong>«Новый»</strong> и вставьте ссылку на стрим справа — каждый стрим станет отдельным проектом.
+      </p>
     </aside>
 
     <main class="main">
       <section class="card" id="assembleCard">
-        <h2>Собрать хайлайт</h2>
-        <p class="lede">Вставьте ссылку на стрим и нажмите «Собрать». Gemini стремится примерно к <strong>25 минутам</strong>, но сам выбирает длину готового видео от <strong>20 до 30 минут</strong>: при нехватке сильных моментов ролик будет короче. Кодек видео — <strong>GPU / CPU</strong> сверху.</p>
+        <h2><span class="step" aria-hidden="true">1</span>Собрать хайлайт</h2>
+        <p class="lede">Вставьте ссылку на стрим и нажмите «Собрать». Пайплайн расшифрует речь, выберет лучшие истории и смонтирует ролик на <strong>20–30 минут</strong> (цель — 25). Кодек видео — переключатель <strong>GPU / CPU</strong> в шапке.</p>
         <label>Ссылка на стрим
-          <input id="runUrl" type="url" placeholder="https://www.youtube.com/watch?v=…">
+          <input id="runUrl" type="url" placeholder="https://www.youtube.com/watch?v=…" autocomplete="off" spellcheck="false">
         </label>
         <div class="row">
           <label>Качество
             <select id="runQuality">
-              <option value="240">240 превью</option>
-              <option value="1080" selected>1080 финал</option>
+              <option value="240">240p — быстрое превью нарезки</option>
+              <option value="1080" selected>1080p — финальный ролик</option>
             </select>
           </label>
         </div>
         <div class="checks">
-          <label><input type="checkbox" id="runKeepPlan"> keep-plan (те же таймкоды, пересобрать видео)</label>
-          <label><input type="checkbox" id="runFromCache"> from-cache (не качать / не ASR заново)</label>
-          <label><input type="checkbox" id="runNoShort"> без TOP-10 для шортсов</label>
+          <label><input type="checkbox" id="runKeepPlan"> <span><b>keep-plan</b> — те же таймкоды, только пересобрать видео</span></label>
+          <label><input type="checkbox" id="runFromCache"> <span><b>from-cache</b> — не качать и не расшифровывать заново</span></label>
+          <label><input type="checkbox" id="runNoShort"> <span>без TOP-10 моментов для Shorts</span></label>
         </div>
         <div class="actions">
           <button type="button" class="primary" id="btnRun">Собрать хайлайт</button>
-          <button type="button" id="btnShortlistUrl">Только TOP-10 шортсов</button>
+          <button type="button" id="btnShortlistUrl">Только TOP-10 для Shorts</button>
         </div>
+        <p class="hint">Обычный цикл: сначала 240p, чтобы проверить нарезку, затем 1080p с <b>keep-plan</b>.</p>
       </section>
 
       <section class="card dim" id="shortCard">
-        <h2>TOP-10 моментов для шортсов</h2>
-        <p class="lede">Сначала собираются <strong>черновики всех 10</strong> в низком качестве с авто-вебкой и низом — сразу после TOP-10 или кнопкой. Превью справа. Для 1080p отметьте нужные, задайте вебку и низ: нарезка как в черновике, только качество.</p>
-        <button type="button" id="btnShortlistProject">Собрать заново по всему стриму</button>
+        <h2><span class="step" aria-hidden="true">2</span>Shorts</h2>
+        <p class="lede">Из TOP-10 моментов сначала собираются <strong>черновики</strong> в низком качестве с авто-вебкой. Превью появятся справа. Отметьте понравившиеся, задайте вебку и нижнюю область — и соберите их в 1080p.</p>
+        <button type="button" id="btnShortlistProject">Пересобрать TOP-10 по всему стриму</button>
         <div id="shortCandidates" class="short-candidates"></div>
-        <p class="hint" id="shortCandidatesEmpty">Сначала соберите 240p-превью, чтобы Gemini подготовил TOP-10.</p>
+        <p class="hint empty-state" id="shortCandidatesEmpty">Сначала соберите 240p-превью хайлайта — вместе с ним появится TOP-10 моментов.</p>
         <label>Id залитого хайлайта
-          <input id="shortHighlightId" type="text" placeholder="N8S7JqvzZio — не id стрима">
+          <input id="shortHighlightId" type="text" placeholder="id ролика на вашем канале — не id стрима" autocomplete="off" spellcheck="false">
         </label>
         <div class="actions">
           <button type="button" id="btnShortDraft" disabled>Собрать черновики всех 10</button>
@@ -89,7 +96,7 @@
         </div>
 
         <h3>Вебка для 1080p</h3>
-        <p class="lede">Нужна только для финала. Обведите область на кадре. Пишется тот же <code>webcam_box.json</code>, что и в CLI.</p>
+        <p class="lede">Нужна только для финала. Загрузите кадр и обведите область вебкамеры. Сохраняется в <code>webcam_box.json</code>, как и в CLI.</p>
         <div class="webcam-wrap">
           <div class="webcam-stage" id="webcamStage">
             <img id="webcamImg" alt="Кадр для вебки" hidden>
@@ -104,15 +111,15 @@
       </section>
 
       <section class="card dim" id="coversCard">
-        <h2>Обложки A/B</h2>
-        <p class="lede">Варианты в <code>covers_ab/</code>. Победителя можно выбрать для загрузки / упаковки.</p>
+        <h2><span class="step" aria-hidden="true">3</span>Обложки</h2>
+        <p class="lede">Несколько вариантов обложки в <code>covers_ab/</code>. Отметьте лучшую — она пойдёт на YouTube при загрузке или упаковке.</p>
         <button type="button" id="btnCovers">Сгенерировать варианты</button>
         <div id="coversGrid" class="covers"></div>
       </section>
 
       <section class="card dim" id="ytCard">
-        <h2>YouTube</h2>
-        <p class="lede">«Загрузить хайлайт» ставит хайлайт и все шортсы в сетку МСК (private → public в слот). Одиночные кнопки шортса — сразу, без расписания. После заливки — title, теги, переводы, обложка.</p>
+        <h2><span class="step" aria-hidden="true">4</span>YouTube</h2>
+        <p class="lede">«Загрузить хайлайт» ставит хайлайт и все Shorts в расписание по МСК (private → public в свой слот). Одиночные кнопки Shorts загружают сразу. После заливки — название, теги, переводы и обложка.</p>
         <div class="actions">
           <button type="button" id="btnYtLogin">Войти в канал</button>
           <button type="button" class="ghost" id="btnYtRefresh">Обновить список роликов</button>
@@ -127,13 +134,13 @@
           </label>
           <label>Упаковать после загрузки
             <select id="ytPackage">
-              <option value="1" selected>да (переводы + обложка)</option>
-              <option value="0">нет, только залить mp4</option>
+              <option value="1" selected>да — переводы и обложка</option>
+              <option value="0">нет — только залить mp4</option>
             </select>
           </label>
         </div>
-        <label>Теги YouTube (хайлайт и шортс — один список)
-          <textarea id="ytTags" rows="3" placeholder="Cake, Кекс, dota2, …"></textarea>
+        <label>Теги YouTube — один список для хайлайта и Shorts
+          <textarea id="ytTags" rows="3" placeholder="ник стримера, игра, хайлайты, highlights, …" spellcheck="false"></textarea>
         </label>
         <p class="hint" id="ytTagsHint">Через запятую. Пустое поле + сохранить для видео — взять общие теги.</p>
         <div class="actions">
@@ -142,11 +149,11 @@
         </div>
         <div class="actions">
           <button type="button" class="danger" id="btnUploadHl">Загрузить хайлайт…</button>
-          <button type="button" class="danger" id="btnUploadShort">Загрузить шортс…</button>
-          <button type="button" class="danger" id="btnUploadShortCap">Загрузить шортс с текстом…</button>
+          <button type="button" class="danger" id="btnUploadShort">Загрузить Shorts…</button>
+          <button type="button" class="danger" id="btnUploadShortCap">Загрузить Shorts с текстом…</button>
         </div>
         <div class="row">
-          <label>Оставить последних хайлайтов
+          <label>Оставить последних хайлайтов на канале
             <input id="ytKeepHighlights" type="number" min="1" max="200" value="10">
           </label>
         </div>
@@ -155,30 +162,40 @@
         </div>
 
         <h3>Уже залитый ролик</h3>
-        <p class="lede">Если грузили руками в Studio — выберите ролик и упакуйте. Id копировать не нужно.</p>
+        <p class="lede">Загрузили вручную через Studio? Выберите ролик и упакуйте — название, переводы и обложка подтянутся из проекта.</p>
         <label>Ролик на канале
           <select id="ytUploads"><option value="">— список после входа —</option></select>
         </label>
         <label>или вставить id / ссылку
-          <input id="ytVideoId" type="text" placeholder="YouTube id или https://youtu.be/…">
+          <input id="ytVideoId" type="text" placeholder="YouTube id или https://youtu.be/…" autocomplete="off" spellcheck="false">
         </label>
         <div class="row">
-          <label>title.txt
+          <label>Источник title.txt
             <select id="packTarget">
               <option value="highlight">хайлайт</option>
-              <option value="short">шортс</option>
-              <option value="short_captions">шортс с текстом</option>
+              <option value="short">Shorts</option>
+              <option value="short_captions">Shorts с текстом</option>
             </select>
           </label>
-          <div class="checks" style="margin-top:1.1rem">
-            <label><input type="checkbox" id="packFresh"> перевести заново</label>
-            <label><input type="checkbox" id="packDry"> только localizations.json</label>
-            <label><input type="checkbox" id="packNoCover"> без обложки</label>
+          <div class="checks checks-inline">
+            <label><input type="checkbox" id="packFresh"> <span>перевести заново</span></label>
+            <label><input type="checkbox" id="packDry"> <span>только localizations.json</span></label>
+            <label><input type="checkbox" id="packNoCover"> <span>без обложки</span></label>
           </div>
         </div>
         <button type="button" class="primary" id="btnPackage">Упаковать в Studio</button>
         <p class="hint" id="ytHint"></p>
       </section>
+
+      <footer class="foot">
+        <span>Highlight <span class="muted">v0.3</span></span>
+        <span class="dot" aria-hidden="true">·</span>
+        <a href="https://github.com/Yamioru/hightlight" target="_blank" rel="noopener">GitHub</a>
+        <span class="dot" aria-hidden="true">·</span>
+        <a href="https://github.com/Yamioru/hightlight/tree/main/docs" target="_blank" rel="noopener">Документация</a>
+        <span class="dot" aria-hidden="true">·</span>
+        <span class="muted">Сервер слушает только 127.0.0.1</span>
+      </footer>
     </main>
 
     <aside class="workbench" id="workbench">
@@ -186,7 +203,7 @@
         <div class="log-head">
           <strong id="logTitle">Лог</strong>
           <div class="log-actions">
-            <span class="muted" id="logStatus">нет задачи</span>
+            <span class="status-badge" id="logStatus" data-status="idle">нет задачи</span>
             <button type="button" class="danger compact" id="btnJobCancel" hidden>Остановить</button>
             <button type="button" class="danger compact" id="btnJobForceCancel" hidden>Остановить сейчас</button>
             <button type="button" class="compact" id="btnJobResume" hidden>Продолжить с последней точки</button>
@@ -196,19 +213,26 @@
       </section>
       <section class="preview-panel">
         <h2>Превью</h2>
-        <p class="lede">Черновики, 1080p и хайлайт — как только файлы появятся.</p>
+        <p class="lede">Черновики Shorts, финальные 1080p и хайлайт — как только файлы появятся на диске.</p>
         <div id="previewGrid" class="preview-grid"></div>
-        <p class="hint" id="previewEmpty">После сборки здесь появятся ролики.</p>
+        <div class="hint empty-state preview-empty" id="previewEmpty">
+          <p>Здесь появятся ролики после сборки.</p>
+          <ol>
+            <li>Вставьте ссылку на стрим и соберите 240p-превью.</li>
+            <li>Проверьте нарезку, затем соберите 1080p с <b>keep-plan</b>.</li>
+            <li>Выберите Shorts, обложку — и загрузите на канал.</li>
+          </ol>
+        </div>
       </section>
     </aside>
   </div>
 
   <dialog id="cropDlg">
     <form method="dialog" class="modal crop-modal">
-      <h2 id="cropTitle">Нижняя область шортса</h2>
-      <p class="lede">Перетащите готовую рамку на нужную часть игрового кадра. Размер рамки уже соответствует нижней части шортса.</p>
+      <h2 id="cropTitle">Нижняя область Shorts</h2>
+      <p class="lede">Перетащите рамку на нужную часть игрового кадра. Её размер уже соответствует нижней половине вертикального видео.</p>
       <div class="crop-stage" id="cropStage">
-        <img id="cropImg" alt="Кадр шортса">
+        <img id="cropImg" alt="Кадр Shorts">
         <div id="cropRect" class="crop-rect"></div>
       </div>
       <menu>
@@ -223,7 +247,7 @@
       <h2 id="confirmTitle">Загрузить на YouTube?</h2>
       <p id="confirmText" class="lede"></p>
       <div id="confirmSchedule" class="sched" hidden></div>
-      <p class="warn" id="confirmWarn">Само ничего не заливается. Это отправит mp4 на канал выбранной приватностью.</p>
+      <p class="warn" id="confirmWarn">Само ничего не заливается. Это отправит mp4 на канал с выбранной приватностью.</p>
       <menu>
         <button type="submit" value="cancel">Отмена</button>
         <button type="submit" value="ok" class="danger" id="confirmOk">Загрузить</button>
@@ -232,10 +256,11 @@
   </dialog>
 
   <div id="uiClosed" class="ui-closed" hidden>
+    <span class="mark big" aria-hidden="true"></span>
     <p>Highlight закрыт.</p>
     <p class="muted">Вкладку можно закрыть. Снова открыть: ярлык или <code>highlight ui</code>.</p>
   </div>
 
-  <script src="/static/app.js?v=20260911-asr-switch"></script>
+  <script src="/static/app.js?v=20261025-polish"></script>
 </body>
 </html>

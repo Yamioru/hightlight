@@ -112,6 +112,12 @@ def pytorch_cuda_ok() -> bool:
         return False
 
 
+_TORCH_CUDA_INSTALL_HINT = (
+    "Нужен torch с CUDA 12.8+: py -3 -m pip install --upgrade torch torchvision "
+    "torchaudio --index-url https://download.pytorch.org/whl/cu128"
+)
+
+
 def pytorch_cuda_hint() -> str:
     try:
         import torch
@@ -126,11 +132,10 @@ def pytorch_cuda_hint() -> str:
         return (
             f"PyTorch {ver} не запускает ядра на {name} (sm_{cap[0]}{cap[1]}). "
             "Whisper (faster-whisper) карту видит, GigaAM — это torch. "
-            "Нужен torch с CUDA 12.8+: py -3 -m pip install --upgrade torch torchvision "
-            "torchaudio --index-url https://download.pytorch.org/whl/cu128"
+            + _TORCH_CUDA_INSTALL_HINT
         )
     except Exception:
-        return "CUDA-ядра PyTorch недоступны на этой видеокарте."
+        return "CUDA-ядра PyTorch недоступны на этой видеокарте. " + _TORCH_CUDA_INSTALL_HINT
 
 
 def _transcribe_whisper(wav_path: Path, *, on_progress: ProgressCb) -> str:

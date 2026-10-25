@@ -41,7 +41,7 @@ class ChapterDedupTests(unittest.TestCase):
 
         block = format_timecode_blocks(
             clips,
-            video_id="fEoquqZ1sIw",
+            video_id="STREAM_ID00",
             intro_sec=20.0,
             bridge_sec=0.0,
         )
@@ -55,10 +55,10 @@ class ChapterDedupTests(unittest.TestCase):
         ]
         self.assertEqual(len(horse_lines), 2, block)
         self.assertEqual(len(square_lines), 2, block)
-        self.assertIn("youtu.be/fEoquqZ1sIw?t=4397", block)
-        self.assertNotIn("youtu.be/fEoquqZ1sIw?t=4464", block)
-        self.assertIn("youtu.be/fEoquqZ1sIw?t=4503", block)
-        self.assertNotIn("youtu.be/fEoquqZ1sIw?t=4538", block)
+        self.assertIn("youtu.be/STREAM_ID00?t=4397", block)
+        self.assertNotIn("youtu.be/STREAM_ID00?t=4464", block)
+        self.assertIn("youtu.be/STREAM_ID00?t=4503", block)
+        self.assertNotIn("youtu.be/STREAM_ID00?t=4538", block)
 
     def test_different_consecutive_titles_stay(self) -> None:
         clips = [
@@ -91,7 +91,7 @@ class StreamDateTests(unittest.TestCase):
         first = apply_real_chapters(
             "ирония про болото.",
             clips,
-            video_id="fEoquqZ1sIw",
+            video_id="STREAM_ID00",
             intro_sec=0.0,
             bridge_sec=0.0,
             stream_date="20260828",
@@ -102,7 +102,7 @@ class StreamDateTests(unittest.TestCase):
         again = apply_real_chapters(
             first,
             clips,
-            video_id="fEoquqZ1sIw",
+            video_id="STREAM_ID00",
             intro_sec=0.0,
             bridge_sec=0.0,
             stream_date="20260828",

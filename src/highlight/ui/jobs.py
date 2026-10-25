@@ -430,9 +430,11 @@ class JobRunner:
             if not retrying:
                 job.finished = time.time()
                 job._run = None
+            # Сначала сохраняем на диск, потом будим ожидающих: тот, кто
+            # дождался job.finished, должен видеть финальный статус в файле.
+            self._persist()
             with job._cv:
                 job._cv.notify_all()
-            self._persist()
 
     def _work_dir_for(self, job: Job) -> Path | None:
         if self._root is None:
@@ -662,7 +664,12 @@ def run_assemble(
     asr_engine: str = "whisper",
 ) -> Callable[[ProgressCb], dict[str, Any]]:
     def _run(log: ProgressCb) -> dict[str, Any]:
-        from highlight.config import asr_engine_scope, parse_asr_engine, video_encoder_scope, which_ffmpeg
+        from highlight.config import (
+            asr_engine_scope,
+            parse_asr_engine,
+            video_encoder_scope,
+            which_ffmpeg,
+        )
         from highlight.pipeline import run_pipeline
 
         which_ffmpeg()
@@ -700,7 +707,12 @@ def run_short(
     asr_engine: str = "whisper",
 ) -> Callable[[ProgressCb], dict[str, Any]]:
     def _run(log: ProgressCb) -> dict[str, Any]:
-        from highlight.config import asr_engine_scope, parse_asr_engine, video_encoder_scope, which_ffmpeg
+        from highlight.config import (
+            asr_engine_scope,
+            parse_asr_engine,
+            video_encoder_scope,
+            which_ffmpeg,
+        )
         from highlight.shorts import build_short, resolve_highlight_dir
 
         which_ffmpeg()
@@ -733,7 +745,12 @@ def run_short_draft(
     skip_done: bool = False,
 ) -> Callable[[ProgressCb], dict[str, Any]]:
     def _run(log: ProgressCb) -> dict[str, Any]:
-        from highlight.config import asr_engine_scope, parse_asr_engine, video_encoder_scope, which_ffmpeg
+        from highlight.config import (
+            asr_engine_scope,
+            parse_asr_engine,
+            video_encoder_scope,
+            which_ffmpeg,
+        )
         from highlight.shorts import build_short_drafts, resolve_highlight_dir
 
         which_ffmpeg()
@@ -867,7 +884,11 @@ def run_upload_bundle(
     def _run(log: ProgressCb) -> dict[str, Any]:
         from datetime import date
 
-        from highlight.shorts import load_shorts_index, short_dir_for_rank, sync_short_highlight_link
+        from highlight.shorts import (
+            load_shorts_index,
+            short_dir_for_rank,
+            sync_short_highlight_link,
+        )
         from highlight.yt_schedule import plan_publish_slots, record_highlight_slot
         from highlight.yt_upload import upload_and_package
 

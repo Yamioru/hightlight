@@ -5,10 +5,11 @@ import shutil
 from pathlib import Path
 from typing import Callable
 
+from PIL import Image
+
 from highlight.cover import extract_frame, hype_cover_lines, render_cover, underground_grade
 from highlight.models import Mode
 from highlight.splash import render_splash
-from PIL import Image
 
 ProgressCb = Callable[[str], None] | None
 

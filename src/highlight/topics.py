@@ -52,6 +52,58 @@ def load_avoid_topics(path: Path | None) -> list[str]:
     return load_topic_list(path)
 
 
+HOOK_EXAMPLES_FILE = "hook_examples.txt"
+HOOK_EXAMPLES_MAX = 12
+
+
+def find_hook_examples_file(work: Path, explicit: Path | None = None) -> Path | None:
+    """hook_examples.txt: фразы-ориентиры стримера для холодного открытия."""
+    return find_topic_file(work, explicit, HOOK_EXAMPLES_FILE)
+
+
+def load_hook_examples(path: Path | None) -> list[str]:
+    """Как load_topic_list, но регистр сохраняется — это цитаты, не подстроки."""
+    if path is None or not path.exists():
+        return []
+    out: list[str] = []
+    seen: set[str] = set()
+    for line in path.read_text(encoding="utf-8", errors="replace").splitlines():
+        raw = line.strip().strip("«»\"'")
+        if not raw or raw.startswith("#"):
+            continue
+        key = raw.lower()
+        if len(key) < 2 or key in seen:
+            continue
+        seen.add(key)
+        out.append(raw)
+        if len(out) >= HOOK_EXAMPLES_MAX:
+            break
+    return out
+
+
+def hook_examples_block(examples: list[str] | None) -> str:
+    """Блок «калибр энергии» для HOOK_PROMPT.
+
+    С примерами — конкретные фразы этого стримера как ориентир тона.
+    Без примеров — общее описание, чтобы промпт работал для любого канала.
+    """
+    if examples:
+        lines = "\n".join(f"- «{ex}»" for ex in examples[:HOOK_EXAMPLES_MAX])
+        return (
+            "Калибр энергии — фразы, которые ЭТОТ стример реально говорил "
+            "(примеры ТОНА, не чеклист мемов; если прозвучало похожее — бери в приоритете):\n"
+            f"{lines}\n"
+        )
+    return (
+        "Калибр энергии (примеры ТОНА, не чеклист мемов):\n"
+        "- короткое стыдное признание — «зачем он это сказал»\n"
+        "- хаотичный выкрик без смысла — живая реакция, не зачитывание мема\n"
+        "- самоирония одной фразой: назвал себя идиотом, признал провал\n"
+        "- короткий тильт: угроза монитору, клавиатуре, игре\n"
+        "- резкое прощание или уход «в сердцах»\n"
+    )
+
+
 def skip_prompt_block(
     hard: list[str] | None = None,
     soft: list[str] | None = None,
