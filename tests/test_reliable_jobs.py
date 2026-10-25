@@ -1561,7 +1561,8 @@ class YoutubeTagsAndLocalesTests(unittest.TestCase):
             title = rank2 / "title.txt"
             title.write_text("t", encoding="utf-8")
             (hl / "highlight.json").write_text("{}", encoding="utf-8")
-            self.assertEqual(stream_dir_from_title(title), root)
+            # resolve(): на Windows CI temp бывает в 8.3-форме (RUNNER~1).
+            self.assertEqual(stream_dir_from_title(title), root.resolve())
 
     def test_category_from_ydl_gaming(self) -> None:
         from highlight.youtube import category_from_ydl
