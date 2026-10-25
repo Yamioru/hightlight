@@ -3,13 +3,14 @@ from __future__ import annotations
 import json
 import re
 import time
-from concurrent.futures import ThreadPoolExecutor, TimeoutError as FuturesTimeout
+from concurrent.futures import ThreadPoolExecutor
+from concurrent.futures import TimeoutError as FuturesTimeout
 from pathlib import Path
 from typing import Any, Callable
 
 from google import genai
-from google.genai import types
 from google.auth.transport.requests import Request
+from google.genai import types
 from google.oauth2.credentials import Credentials
 from google_auth_oauthlib.flow import InstalledAppFlow
 from googleapiclient.discovery import build
@@ -18,11 +19,23 @@ from googleapiclient.errors import HttpError
 from highlight.config import (
     DEFAULT_YT_LANGUAGE,
     ROOT,
-    gemini_api_key,
     parse_json_loose,
     sleep_backoff,
 )
-from highlight.gemini_limit import GATE, classify_quota
+from highlight.gemini_client import (
+    api_key_id,
+    block_pair,
+    client_for,
+    log_gemini_request,
+    next_pair,
+    note_key_swap,
+    note_success,
+    ready_pairs,
+    resolve_keys,
+    skip_missing_pair,
+    wait_s_pairs,
+)
+from highlight.gemini_limit import classify_quota
 
 # YouTube auto-dubbing language catalog (Help Center matrix), excl. Russian default.
 # Codes are BCP-47 for videos.localizations. From Russian audio YouTube usually
@@ -57,7 +70,6 @@ _LOCALIZE_MODELS = (
     "gemini-2.5-flash",
     "gemini-flash-latest",
 )
-_gemini_client: genai.Client | None = None
 _logged_localize_model = False
 
 ProgressCb = Callable[[str], None] | None
@@ -218,27 +230,37 @@ def _localize_models() -> tuple[str, ...]:
     return tuple(ordered)
 
 
-def _client() -> genai.Client:
-    global _gemini_client
-    if _gemini_client is None:
-        _gemini_client = genai.Client(
-            api_key=gemini_api_key(),
-            http_options=types.HttpOptions(timeout=_GEMINI_TIMEOUT_MS),
-        )
-    return _gemini_client
+def _client(key: str | None = None) -> genai.Client:
+    """Compat wrapper — prefer client_for(key) for multi-key."""
+    return client_for(key or resolve_keys()[0], timeout_ms=_GEMINI_TIMEOUT_MS)
 
 
 def _gemini_json(prompt: str, *, temperature: float = 0.2) -> dict[str, Any]:
     global _logged_localize_model
-    client = _client()
-    last_err: Exception | None = None
+    keys = resolve_keys()
     models = _localize_models()
-    for model in models:
-        if model not in GATE.ready(models):
+    last_err: Exception | None = None
+    last_key = keys[0]
+    # Walk ready (key, model) pairs; block per-key slots on quota.
+    deadline = time.monotonic() + 180.0
+    while time.monotonic() < deadline:
+        pairs = ready_pairs(keys, models)
+        if not pairs:
+            wait = wait_s_pairs(keys, models)
+            if wait is None:
+                break
+            time.sleep(min(wait, 10.0))
             continue
+        key, model = pairs[0]
+        if key != last_key:
+            note_key_swap(last_key, key, "localize")
+            last_key = key
+        client = client_for(key, timeout_ms=_GEMINI_TIMEOUT_MS)
         use_temp = True
         thinking = True
+        switched = False
         for attempt in range(3):
+            started = time.perf_counter()
             try:
 
                 def _call(
@@ -273,12 +295,35 @@ def _gemini_json(prompt: str, *, temperature: float = 0.2) -> dict[str, Any]:
                         raise TimeoutError(
                             f"Gemini {model} не ответил за {_GEMINI_TIMEOUT_MS // 1000}с"
                         ) from exc
+                log_gemini_request(
+                    source="localize",
+                    label="localize",
+                    key=key,
+                    model=model,
+                    prompt=prompt,
+                    attempt=attempt + 1,
+                    ok=True,
+                    elapsed_ms=(time.perf_counter() - started) * 1000.0,
+                    response_chars=len(json.dumps(data, ensure_ascii=False)),
+                )
                 if not _logged_localize_model:
-                    print(f"Gemini localize: {model}")
+                    print(f"Gemini localize: {model} [{api_key_id(key)}]")
                     _logged_localize_model = True
+                note_success(key, model)
                 return data
             except Exception as exc:
                 last_err = exc
+                log_gemini_request(
+                    source="localize",
+                    label="localize",
+                    key=key,
+                    model=model,
+                    prompt=prompt,
+                    attempt=attempt + 1,
+                    ok=False,
+                    elapsed_ms=(time.perf_counter() - started) * 1000.0,
+                    error=str(exc),
+                )
                 msg = str(exc).lower()
                 if thinking and any(
                     w in msg for w in ("thinking", "budget", "not supported")
@@ -301,15 +346,24 @@ def _gemini_json(prompt: str, *, temperature: float = 0.2) -> dict[str, Any]:
                     quota = classify_quota(exc)
                     if quota:
                         kind, wait_s = quota
-                        GATE.block(model, kind, wait_s)
+                        block_pair(key, model, kind, wait_s)
+                        nxt = next_pair(keys, models, key, model)
+                        if nxt and nxt[0] != key:
+                            note_key_swap(key, nxt[0], f"лимит {kind.upper()}")
+                    switched = True
                     break
                 if "not found" in msg or ("invalid" in msg and "model" in msg):
-                    GATE.skip_missing(model)
+                    skip_missing_pair(key, model)
+                    switched = True
                     break
                 if "timeout" in msg or "timed out" in msg:
+                    switched = True
                     break
                 sleep_backoff(attempt, base=2.0)
-        continue
+        if switched:
+            continue
+        # exhausted attempts on this pair without switching — cool briefly
+        block_pair(key, model, "rpm", 5.0)
     raise RuntimeError(f"Gemini не ответил: {last_err}")
 
 
@@ -566,7 +620,12 @@ def localize_video_from_title_file(
     out_json: Path | None = None,
     on_progress: ProgressCb = None,
 ) -> dict[str, dict[str, str]]:
-    from highlight.config import resolve_upload_category, resolve_upload_tags, stream_dir_from_title, youtube_tags_info
+    from highlight.config import (
+        resolve_upload_category,
+        resolve_upload_tags,
+        stream_dir_from_title,
+        youtube_tags_info,
+    )
 
     title, prose, chapters, stream = split_title_file(title_file)
     _, description = parse_title_file(title_file)

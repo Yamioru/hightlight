@@ -3,8 +3,8 @@ from __future__ import annotations
 import re
 import threading
 import time
-from highlight.config import check_cancelled
 
+from highlight.config import check_cancelled
 
 Kind = str  # "rpm" | "rpd" | "tpm"
 
